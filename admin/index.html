@@ -995,6 +995,9 @@ body.doc-open{overflow:hidden}
       txt:'<b>'+pr.today+' promise'+(pr.today>1?'s':'')+' to pay</b> due today.'});
     var bk=backupAge();
     var mp=membersCfg();
+    var mpos=mp?memberPosition():null;
+    if(mpos&&mpos.owedTotal>0) items.push({tag:"info",label:"Members",go:function(){go("members");},
+      txt:'<b>'+money(mpos.owedTotal)+'</b> in declared dividends is still owed: '+mpos.members.filter(function(m){ return m.owed>0; }).map(function(m){ return esc(m.name)+' '+money(m.owed); }).join(", ")+'.'});
     if(mp&&mp.lockUntil){ var dl=daysBetween(todayISO(),mp.lockUntil), paidAfter=distributionsList().some(function(d){ return String(d.date)>=mp.lockUntil; });
       if(dl<=14&&!paidAfter) items.push({tag:"info",label:"Members",go:function(){go("members");},txt:dl>0?"The profit lock-up ends on "+fmtDate(mp.lockUntil)+" ("+dl+" day"+(dl===1?"":"s")+"). Agree with your members whether to pay out or extend.":"The profit lock-up ended on "+fmtDate(mp.lockUntil)+". Decide on a distribution, or extend it."}); }
     if(bk===null||bk>7) items.push({tag:"warn",label:"Backup",go:function(){go("history");},
@@ -4392,17 +4395,36 @@ body.doc-open{overflow:hidden}
     if(!m||!Array.isArray(m.list)) return null;
     var list=m.list.filter(function(x){ return x&&cleanText(x.name); }).map(function(x){ return { id:String(x.id), name:cleanText(x.name), share:Number(x.share)||0 }; });
     if(!list.length) return null;
-    return { list:list, start:String(m.start||""), lockUntil:String(m.lockUntil||""), taxPct:Math.max(0,Number(m.taxPct)||0), reserve:Math.max(0,Number(m.reserve)||0) };
+    var decl=(Array.isArray(m.declarations)?m.declarations:[]).filter(function(x){ return x&&x.id&&Array.isArray(x.parts); });
+    return { list:list, start:String(m.start||""), lockUntil:String(m.lockUntil||""), taxPct:Math.max(0,Number(m.taxPct)||0), reserve:Math.max(0,Number(m.reserve)||0), declarations:decl };
   }
+  // A dividend is declared once (total split by interest) and each member is
+  // paid when they actually take it: now, later, or in parts. Payments are
+  // money out (capital) tagged with the dividend's id and the member, so cash
+  // only drops when money really leaves. Older distributions were paid to
+  // everyone at once and have no declaration: declared = paid.
   function distributionsList(){
-    var by={};
+    var by={}, cfg=membersCfg(), decl=cfg?cfg.declarations:[];
+    decl.forEach(function(x){
+      by[x.id]={ id:x.id, date:x.date, total:num(x.total), declared:true, accountId:x.accountId||"", reference:x.reference||"",
+        parts:x.parts.map(function(p){ return { memberId:p.memberId, memberName:p.memberName, share:p.share, amount:num(p.amount) }; }), payments:[] };
+    });
     (state.capital||[]).forEach(function(c){
       if(c.kind!=="distribution"||c.direction!=="out"||!c.distributionId) return;
-      var g=by[c.distributionId]||(by[c.distributionId]={ id:c.distributionId, date:c.date, total:0, parts:[], accountId:acctOf(c), reference:c.reference||"" });
-      g.total=num(g.total+num(c.amount)); g.parts.push(c); if(String(c.date)<String(g.date)) g.date=c.date;
+      var g=by[c.distributionId];
+      if(!g) g=by[c.distributionId]={ id:c.distributionId, date:c.date, total:0, declared:false, parts:[], payments:[], accountId:acctOf(c), reference:c.reference||"" };
+      g.payments.push(c);
+      if(!g.declared){ g.total=num(g.total+num(c.amount)); g.parts.push(c); if(String(c.date)<String(g.date)) g.date=c.date; }
     });
-    return Object.keys(by).map(function(k){ return by[k]; }).sort(function(a,b){ return String(b.date).localeCompare(String(a.date)); });
+    return Object.keys(by).map(function(k){
+      var g=by[k];
+      g.paidBy={}; g.payments.forEach(function(c){ g.paidBy[c.memberId]=num((g.paidBy[c.memberId]||0)+num(c.amount)); });
+      g.paid=num(g.payments.reduce(function(a,c){ return a+num(c.amount); },0));
+      g.owed=num(Math.max(0,g.total-g.paid));
+      return g;
+    }).sort(function(a,b){ return String(b.date).localeCompare(String(a.date)); });
   }
+
   // Cash-basis profit between two dates (interest collected, less expenses and write-offs).
   function profitBetween(from, to){
     var rv=revenueByPayment(), rev=0, ex=0, wo=0;
@@ -4423,17 +4445,22 @@ body.doc-open{overflow:hidden}
     var cfg=membersCfg(); if(!cfg) return null;
     var t=totals(), p=profitBetween(cfg.start, ""), all=distributionsList();
     var ds=all.filter(function(d){ return !cfg.start||String(d.date)>=cfg.start; });
-    var paid=num(ds.reduce(function(s,d){ return s+d.total; },0));
+    var paid=num(ds.reduce(function(s,d){ return s+d.paid; },0));
+    var declared=num(ds.reduce(function(s,d){ return s+d.total; },0));
+    var owedTotal=num(ds.reduce(function(s,d){ return s+d.owed; },0));
     var holdBack=num(rows.filter(function(r){ return r.status==="overdue"; }).reduce(function(s,r){ return s+r.principalOutstanding; },0));
     var tax=num(Math.max(0,p.net)*cfg.taxPct/100);
-    var available=num(Math.max(0, p.net-paid-holdBack-tax));
-    var cashFree=num(Math.max(0, t.cash-cfg.reserve));
+    var available=num(Math.max(0, p.net-declared-holdBack-tax));
+    var cashFree=num(Math.max(0, t.cash-cfg.reserve-owedTotal));
     var today=todayISO(), locked=!!(cfg.lockUntil&&today<cfg.lockUntil);
     var suggested=locked?0:Math.max(0, Math.floor(Math.min(available*0.5, cashFree)/100)*100);
-    return { cfg:cfg, totals:t, profit:p, distributions:ds, all:all, paid:paid, holdBack:holdBack, tax:tax, available:available, cashFree:cashFree, locked:locked, suggested:suggested,
+    return { cfg:cfg, totals:t, profit:p, distributions:ds, all:all, paid:paid, declared:declared, owedTotal:owedTotal, holdBack:holdBack, tax:tax, available:available, cashFree:cashFree, locked:locked, suggested:suggested,
       members:cfg.list.map(function(m){
-        var got=num(ds.reduce(function(s,d){ return s+d.parts.filter(function(x){ return x.memberId===m.id; }).reduce(function(a,x){ return a+num(x.amount); },0); },0));
-        return { id:m.id, name:m.name, share:m.share, profitShare:num(p.net*m.share/100), received:got, assetShare:num(t.totalFunds*m.share/100) };
+        var got=num(ds.reduce(function(s,d){ return s+num(d.paidBy[m.id]||0); },0));
+        var dec=num(ds.reduce(function(s,d){ return s+d.parts.filter(function(x){ return x.memberId===m.id; }).reduce(function(a,x){ return a+num(x.amount); },0); },0));
+        // Share of the business: what's left after dividends still owed, by
+        // interest (what a member is owed is theirs on top, shown as Owed).
+        return { id:m.id, name:m.name, share:m.share, profitShare:num(p.net*m.share/100), declared:dec, received:got, owed:num(Math.max(0,dec-got)), assetShare:num((t.totalFunds-owedTotal)*m.share/100) };
       }) };
   }
   function daysBetween(a,b){ return Math.round((new Date(b+"T00:00:00")-new Date(a+"T00:00:00"))/86400000); }
@@ -4456,32 +4483,36 @@ body.doc-open{overflow:hidden}
         ? '<div class="arow"><span class="tag info">Locked</span><span class="txt">Profit is kept in the business until <b>'+esc(fmtLong(cfg.lockUntil))+'</b> ('+daysBetween(today,cfg.lockUntil)+' days). No payouts before then.</span></div>'
         : '<div class="arow"><span class="tag good">Open</span><span class="txt">The lock-up ended on '+esc(fmtLong(cfg.lockUntil))+'. Payouts can be made, shared by the members\' interests.</span></div>';
     }
-    var h='<div class="toolbar"><span style="flex:1"></span><button class="btn ghost sm" id="mEdit">Edit members</button><button class="btn sm" id="mPay"'+(pos.locked?' disabled title="Locked until '+esc(fmtLong(cfg.lockUntil))+'"':'')+'>Record a distribution</button></div>'
+    var h='<div class="toolbar"><span style="flex:1"></span><button class="btn ghost sm" id="mEdit">Edit members</button><button class="btn sm" id="mPay"'+(pos.locked?' disabled title="Locked until '+esc(fmtLong(cfg.lockUntil))+'"':'')+'>Declare a dividend</button></div>'
       + '<div class="strip">'
         + stat("Profit since "+fmtDate(cfg.start||today), money(pos.profit.net), "interest less expenses and write-offs")
-        + stat("Paid out to members", money(pos.paid), pos.distributions.length+" distribution"+(pos.distributions.length===1?"":"s"))
+        + stat("Paid out to members", money(pos.paid), pos.distributions.length+" dividend"+(pos.distributions.length===1?"":"s")+" declared")
+        + stat("Owed to members", money(pos.owedTotal), pos.owedTotal>0?"declared, not yet taken":"nothing outstanding")
         + stat("Available to pay out", money(pos.available), "after hold-backs below")
         + stat("Cash in the bank", money(pos.totals.cash), cfg.reserve?"keeping "+money(cfg.reserve)+" for lending":"")
       + '</div>'
       + (lockNote?'<div class="card" style="margin-top:14px">'+lockNote+'</div>':'')
-      + '<div class="grid2" style="margin-top:14px">'
-      + '<div class="panel"><div class="ph"><h3>Members</h3><span class="n">'+pos.members.length+'</span></div><div class="table-scroll"><table><thead><tr><th>Member</th><th class="r">Share</th><th class="r">Share of profit</th><th class="r">Paid out</th><th class="r">Share of the business</th></tr></thead><tbody>'
-        + pos.members.map(function(m){ var nw=' style="white-space:nowrap"'; return '<tr><td><b>'+esc(m.name)+'</b></td><td class="r num"'+nw+'>'+esc(String(m.share))+'%</td><td class="r num"'+nw+'>'+money(m.profitShare)+'</td><td class="r num"'+nw+'>'+money(m.received)+'</td><td class="r num"'+nw+'>'+money(m.assetShare)+'</td></tr>'; }).join("")
-        + '</tbody></table></div><p style="font-size:11.5px;color:var(--muted);margin:10px 18px 14px">Share of the business is the member\'s share of total funds (cash plus money out on loan), the usual basis for a buy-back at net asset value.</p></div>'
-      + '<div class="card"><div class="ch"><h3>What can be paid out</h3></div><div class="ledger">'
+      + '<div style="margin-top:14px">'
+      + '<div class="panel"><div class="ph"><h3>Members</h3><span class="n">'+pos.members.length+'</span></div><div class="table-scroll"><table><thead><tr><th>Member</th><th class="r">Share</th><th class="r">Share of profit</th><th class="r">Declared</th><th class="r">Paid out</th><th class="r">Owed</th><th class="r">Share of the business</th><th></th></tr></thead><tbody>'
+        + pos.members.map(function(m){ var nw=' style="white-space:nowrap"'; return '<tr><td><b>'+esc(m.name)+'</b></td><td class="r num"'+nw+'>'+esc(String(m.share))+'%</td><td class="r num"'+nw+'>'+money(m.profitShare)+'</td><td class="r num"'+nw+'>'+money(m.declared)+'</td><td class="r num"'+nw+'>'+money(m.received)+'</td>'
+          +'<td class="r num"'+nw+'>'+(m.owed>0?'<b style="color:var(--warn)">'+money(m.owed)+'</b>':money(0))+'</td><td class="r num"'+nw+'>'+money(m.assetShare)+'</td>'
+          +'<td class="r">'+(m.owed>0?'<button class="btn sm" data-mpayowed="'+esc(m.id)+'">Pay</button>':'')+'</td></tr>'; }).join("")
+        + '</tbody></table></div><p style="font-size:11.5px;color:var(--muted);margin:10px 18px 14px">Share of the business is the member\'s share of total funds (cash plus money out on loan) after dividends still owed, the usual basis for a buy-back at net asset value. Owed is a declared dividend the member hasn\'t taken yet; tap <b>Pay</b> when they take it, in full or in part.</p></div>'
+      + '<div class="card" style="margin-top:14px"><div class="ch"><h3>What can be paid out</h3></div><div class="ledger">'
         + '<div class="lrow"><span class="lk">Profit since '+esc(fmtDate(cfg.start||today))+'<small>interest '+esc(money(pos.profit.revenue))+' less expenses '+esc(money(pos.profit.expenses))+(pos.profit.writeoffs?' and write-offs '+esc(money(pos.profit.writeoffs)):'')+'</small></span><span class="lv">'+money(pos.profit.net)+'</span></div>'
-        + '<div class="lrow sub"><span class="lk">Less already paid out</span><span class="lv">−'+money(pos.paid)+'</span></div>'
+        + '<div class="lrow sub"><span class="lk">Less dividends already declared<small>'+esc(money(pos.paid))+' paid · '+esc(money(pos.owedTotal))+' still owed</small></span><span class="lv">−'+money(pos.declared)+'</span></div>'
         + '<div class="lrow sub"><span class="lk">Less held back for overdue loans<small>principal still out on overdue loans</small></span><span class="lv">−'+money(pos.holdBack)+'</span></div>'
         + (cfg.taxPct?'<div class="lrow sub"><span class="lk">Less set aside for tax ('+esc(String(cfg.taxPct))+'% of profit)</span><span class="lv">−'+money(pos.tax)+'</span></div>':'')
         + '<div class="lrow total"><span class="lk">Available to pay out</span><span class="lv">'+money(pos.available)+'</span></div>'
-        + '<div class="lrow memo"><span class="lk">Cash free after the lending reserve</span><span class="lv">'+money(pos.cashFree)+'</span></div>'
+        + '<div class="lrow memo"><span class="lk">Cash free after the lending reserve'+(pos.owedTotal?' and what\'s owed to members':'')+'</span><span class="lv">'+money(pos.cashFree)+'</span></div>'
         + (pos.locked?'':'<div class="lrow memo"><span class="lk">Suggested payout (half of what\'s available, within free cash)</span><span class="lv">'+money(pos.suggested)+'</span></div>')
       + '</div></div></div>'
       + '<div class="panel" style="margin-top:14px"><div class="ph"><h3>Distributions</h3><span class="n">'+pos.all.length+'</span></div><div class="table-scroll"><table><thead><tr><th>Date</th><th class="r">Total</th>'
         + cfg.list.map(function(m){ return '<th class="r">'+esc(m.name)+'</th>'; }).join("")+'<th>From</th><th></th></tr></thead><tbody>'
         + (pos.all.length? pos.all.map(function(d){
             return '<tr><td class="num" style="white-space:nowrap">'+fmtDate(d.date)+(d.reference?'<br><span style="color:var(--muted);font-size:11.5px">'+esc(d.reference)+'</span>':'')+'</td><td class="r num"><b>'+money(d.total)+'</b></td>'
-              + cfg.list.map(function(m){ var a=d.parts.filter(function(x){ return x.memberId===m.id; }).reduce(function(s,x){ return s+num(x.amount); },0); return '<td class="r num">'+(a?money(a):"—")+'</td>'; }).join("")
+              + cfg.list.map(function(m){ var a=d.parts.filter(function(x){ return x.memberId===m.id; }).reduce(function(s,x){ return s+num(x.amount); },0), pd=num(d.paidBy[m.id]||0), ow=num(Math.max(0,a-pd));
+                  return '<td class="r num">'+(a?money(a)+'<br><span style="font-size:11.5px;color:'+(ow>0?'var(--warn)':'var(--muted)')+'">'+(ow>0?(pd>0?money(pd)+' paid · ':'')+money(ow)+' owed':'paid')+'</span>':"—")+'</td>'; }).join("")
               + '<td>'+esc(accountNameById(d.accountId))+'</td><td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-mres="'+esc(d.id)+'">Resolution</button> <button class="pdel" data-mdel="'+esc(d.id)+'" title="Delete this distribution">×</button></td></tr>';
           }).join("") : '<tr><td colspan="'+(4+cfg.list.length)+'" class="empty">No distributions yet.</td></tr>')
         + '</tbody></table></div></div>';
@@ -4490,6 +4521,7 @@ body.doc-open{overflow:hidden}
     var pay=$("mPay"); if(pay&&!pos.locked) pay.addEventListener("click",function(){ openDistributionForm(); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-mres]"),function(b){ b.addEventListener("click",function(){ var d=pos.all.find(function(x){ return x.id===b.getAttribute("data-mres"); }); if(d) showDocument(resolutionParts(d)); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-mdel]"),function(b){ b.addEventListener("click",function(){ deleteDistribution(b.getAttribute("data-mdel")); }); });
+    Array.prototype.forEach.call(c.querySelectorAll("[data-mpayowed]"),function(b){ b.addEventListener("click",function(){ openPayOwedForm(b.getAttribute("data-mpayowed")); }); });
   }
 
   function openMembersForm(){
@@ -4520,7 +4552,7 @@ body.doc-open{overflow:hidden}
       var tax=Number(fval("f_mtax"))||0, res=Number(fval("f_mres"))||0;
       if(tax<0||tax>60){ ferr("Tax set-aside must be between 0 and 60%."); return; }
       if(res<0){ ferr("The lending reserve can't be negative."); return; }
-      commit(function(data){ if(!data.settings||typeof data.settings!=="object") data.settings={}; data.settings.members={ list:out, start:st, lockUntil:lk||"", taxPct:tax, reserve:num(res), updatedAt:new Date().toISOString() }; }, "Members saved.");
+      commit(function(data){ if(!data.settings||typeof data.settings!=="object") data.settings={}; var keep=(data.settings.members&&Array.isArray(data.settings.members.declarations))?data.settings.members.declarations:[]; data.settings.members={ list:out, start:st, lockUntil:lk||"", taxPct:tax, reserve:num(res), declarations:keep, updatedAt:new Date().toISOString() }; }, "Members saved.");
     });
   }
 
@@ -4528,49 +4560,94 @@ body.doc-open{overflow:hidden}
     var pos=memberPosition(); if(!pos) return openMembersForm();
     if(pos.locked){ toast("Payouts are locked until "+fmtLong(pos.cfg.lockUntil)+".","err"); return; }
     var bal=accountBalances();
-    var body='<p style="font-size:12.5px;color:var(--muted);margin:0 0 12px">Available to pay out: <b>'+money(pos.available)+'</b> · cash free after the lending reserve: <b>'+money(pos.cashFree)+'</b>. The amount is split by the members\' interests.</p>'
-      + '<div class="field row"><div><label>Total to pay out (N$)</label><input id="f_damt" class="num" type="number" min="0" step="0.01" value="'+esc(String(pos.suggested||""))+'"></div><div><label>Date</label><input id="f_ddate" type="date" value="'+todayISO()+'"></div></div>'
+    var body='<p style="font-size:12.5px;color:var(--muted);margin:0 0 12px">Available to pay out: <b>'+money(pos.available)+'</b> · cash free after the lending reserve: <b>'+money(pos.cashFree)+'</b>. The dividend is split by the members\' interests. Tick who is paid now; the rest is recorded as owed and paid later with <b>Pay</b>.</p>'
+      + '<div class="field row"><div><label>Total dividend (N$)</label><input id="f_damt" class="num" type="number" min="0" step="0.01" value="'+esc(String(pos.suggested||""))+'"></div><div><label>Date</label><input id="f_ddate" type="date" value="'+todayISO()+'"></div></div>'
       + accountSelectHtml("f_dacct", preferredAccountId(), "Paid from")
-      + '<div class="field"><label>Reference</label><input id="f_dref" placeholder="e.g. Profit distribution Feb 2027"></div>'
+      + '<div class="field"><label>Reference</label><input id="f_dref" placeholder="e.g. Dividend November 2026"></div>'
       + '<div id="f_dsplit"></div>'
       + '<p style="margin:10px 0 0"><button type="button" class="btn ghost sm" id="f_dres">Print the members\' resolution first</button></p>'
-      + '<p style="font-size:11.5px;color:var(--muted);margin:8px 0 0">Sign the resolution, pay each member by bank transfer, then save here. Payouts are recorded as money out, so cash drops and profit is unchanged.</p>'
+      + '<p style="font-size:11.5px;color:var(--muted);margin:8px 0 0">Sign the resolution and pay the members who take their share now. Only money actually paid lowers cash; what\'s owed is shown on this page until it\'s paid.</p>'
       + '<div class="formerr" id="f_err"></div>';
+    var paidNow={}; pos.cfg.list.forEach(function(m){ paidNow[m.id]=true; });
     function draft(){
-      var amt=num(fval("f_damt")); return { id:"draft", date:fval("f_ddate")||todayISO(), total:amt, accountId:fval("f_dacct"), reference:cleanText(fval("f_dref")),
-        parts:splitByShare(amt,pos.cfg.list).map(function(x){ return { memberId:x.id, memberName:x.name, share:x.share, amount:x.amount }; }) };
+      var amt=num(fval("f_damt"));
+      return { id:"draft", date:fval("f_ddate")||todayISO(), total:amt, accountId:fval("f_dacct"), reference:cleanText(fval("f_dref")),
+        parts:splitByShare(amt,pos.cfg.list).map(function(x){ return { memberId:x.id, memberName:x.name, share:x.share, amount:x.amount, now:!!paidNow[x.id] }; }) };
     }
     function preview(){
       var d=draft(), box=$("f_dsplit"); if(!box) return;
-      box.innerHTML='<table class="dtable"><thead><tr><th>Member</th><th class="r">Interest</th><th class="r">Receives</th></tr></thead><tbody>'
-        + d.parts.map(function(x){ return '<tr><td>'+esc(x.memberName)+'</td><td class="r num">'+esc(String(x.share))+'%</td><td class="r num">'+money(x.amount)+'</td></tr>'; }).join("")+'</tbody></table>';
+      box.innerHTML='<table class="dtable"><thead><tr><th>Member</th><th class="r">Interest</th><th class="r">Share</th><th class="r">Paid now?</th></tr></thead><tbody>'
+        + d.parts.map(function(x){ return '<tr><td>'+esc(x.memberName)+'</td><td class="r num">'+esc(String(x.share))+'%</td><td class="r num">'+money(x.amount)+'</td>'
+          +'<td class="r"><label style="display:inline-flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" data-dnow="'+esc(x.memberId)+'"'+(x.now?' checked':'')+'> '+(x.now?'paid now':'owed')+'</label></td></tr>'; }).join("")
+        + '</tbody></table>';
+      Array.prototype.forEach.call(box.querySelectorAll("[data-dnow]"),function(cb){ cb.addEventListener("change",function(){ paidNow[cb.getAttribute("data-dnow")]=cb.checked; preview(); }); });
     }
-    openModal("Record a distribution", body, "Save distribution", function(){
+    openModal("Declare a dividend", body, "Save dividend", function(){
       var d=draft(), acct=d.accountId;
-      if(!(d.total>0)){ ferr("Enter the total to pay out."); return; }
-      if(!d.date||d.date>todayISO()){ ferr("Pick the date it was paid (not in the future)."); return; }
-      if(pos.cfg.lockUntil&&d.date<pos.cfg.lockUntil){ ferr("Payouts are locked until "+fmtLong(pos.cfg.lockUntil)+"."); return; }
-      if(d.total>num(bal[acct]||0)+0.001){ ferr("That's more than the "+money(bal[acct]||0)+" in "+accountNameById(acct)+"."); return; }
-      if(d.total>pos.available+0.001&&!confirm(money(d.total)+" is more than the "+money(pos.available)+" available after hold-backs. Pay it out anyway?")) return;
-      if(d.total>pos.cashFree+0.001&&!confirm("This leaves less than your lending reserve of "+money(pos.cfg.reserve)+" in the bank. Continue?")) return;
+      var nowTotal=num(d.parts.filter(function(x){ return x.now; }).reduce(function(s,x){ return s+x.amount; },0));
+      if(!(d.total>0)){ ferr("Enter the total dividend."); return; }
+      if(!d.date||d.date>todayISO()){ ferr("Pick the date (not in the future)."); return; }
+      if(pos.cfg.lockUntil&&d.date<pos.cfg.lockUntil){ ferr("Payouts are locked until "+fmtLong(pos.cfg.lockUntil)+". Change this under Edit members."); return; }
+      if(nowTotal>num(bal[acct]||0)+0.001){ ferr("Paying "+money(nowTotal)+" now is more than the "+money(bal[acct]||0)+" in "+accountNameById(acct)+"."); return; }
+      if(d.total>pos.available+0.001&&!confirm(money(d.total)+" is more than the "+money(pos.available)+" available from profit after hold-backs. Part of it comes out of the members' capital. Declare it anyway?")) return;
+      if(nowTotal>pos.cashFree+0.001&&!confirm("Paying "+money(nowTotal)+" now leaves less than your lending reserve in the bank. Continue?")) return;
       var gid=uid("dist"), now=new Date().toISOString();
       ui.lastAccount=acct;
       commit(function(data){
+        if(!data.settings||typeof data.settings!=="object") data.settings={};
+        var m=data.settings.members||{}; if(!Array.isArray(m.declarations)) m.declarations=[];
+        m.declarations.push({ id:gid, date:d.date, total:d.total, accountId:acct, reference:d.reference, createdAt:now,
+          parts:d.parts.map(function(x){ return { memberId:x.memberId, memberName:x.memberName, share:x.share, amount:x.amount }; }) });
+        data.settings.members=m;
         if(!Array.isArray(data.capital)) data.capital=[];
         d.parts.forEach(function(x){
-          if(!(x.amount>0)) return;
-          data.capital.push({ id:uid("capital"), createdAt:now, direction:"out", amount:x.amount, date:d.date, accountId:acct, kind:"distribution", distributionId:gid, memberId:x.memberId, memberName:x.memberName, share:x.share, reference:d.reference, note:"Profit distribution — "+x.memberName+" ("+x.share+"%)" });
+          if(!x.now||!(x.amount>0)) return;
+          data.capital.push({ id:uid("capital"), createdAt:now, direction:"out", amount:x.amount, date:d.date, accountId:acct, kind:"distribution", distributionId:gid, memberId:x.memberId, memberName:x.memberName, share:x.share, reference:d.reference, note:"Dividend — "+x.memberName+" ("+x.share+"%)" });
         });
-      }, "Distribution of "+money(d.total)+" saved.");
+      }, "Dividend of "+money(d.total)+" saved"+(nowTotal<d.total?"; "+money(num(d.total-nowTotal))+" is owed.":"."));
     });
     $("f_damt").addEventListener("input",preview); preview();
     $("f_dres").addEventListener("click",function(){ var d=draft(); if(!(d.total>0)){ ferr("Enter the total first."); return; } showDocument(resolutionParts(d)); });
   }
+  // Pay a member what they're owed from declared dividends: all of it or part,
+  // oldest dividend first.
+  function openPayOwedForm(memberId){
+    var pos=memberPosition(); if(!pos) return;
+    var m=pos.members.find(function(x){ return x.id===memberId; }); if(!m||!(m.owed>0)) return;
+    var bal=accountBalances();
+    var body='<p style="margin:0 0 12px"><b>'+esc(m.name)+'</b> is owed <b>'+money(m.owed)+'</b> from declared dividends.</p>'
+      + '<div class="field row"><div><label>Amount paid now (N$)</label><input id="f_poamt" class="num" type="number" min="0" step="0.01" value="'+esc(String(m.owed))+'"></div><div><label>Date</label><input id="f_podate" type="date" value="'+todayISO()+'"></div></div>'
+      + accountSelectHtml("f_poacct", preferredAccountId(), "Paid from")
+      + '<p style="font-size:11.5px;color:var(--muted);margin:4px 0 0">Pay less to take it in parts; the rest stays owed.</p><div class="formerr" id="f_err"></div>';
+    openModal("Pay "+m.name, body, "Save payment", function(){
+      var amt=num(fval("f_poamt")), date=fval("f_podate"), acct=fval("f_poacct");
+      if(!(amt>0)){ ferr("Enter the amount paid."); return; }
+      if(amt>m.owed+0.001){ ferr(m.name+" is owed "+money(m.owed)+"."); return; }
+      if(!date||date>todayISO()){ ferr("Pick the date it was paid (not in the future)."); return; }
+      if(amt>num(bal[acct]||0)+0.001){ ferr("That's more than the "+money(bal[acct]||0)+" in "+accountNameById(acct)+"."); return; }
+      if(amt>num(Math.max(0,pos.totals.cash-pos.cfg.reserve))+0.001&&!confirm("This leaves less than your lending reserve in the bank. Continue?")) return;
+      var left=amt, now=new Date().toISOString(), pays=[];
+      pos.distributions.slice().sort(function(a,b){ return String(a.date).localeCompare(String(b.date)); }).forEach(function(d){
+        if(left<=0) return;
+        var part=d.parts.filter(function(x){ return x.memberId===memberId; })[0]; if(!part) return;
+        var ow=num(num(part.amount)-num(d.paidBy[memberId]||0)); if(ow<=0) return;
+        var take=num(Math.min(ow,left)); left=num(left-take);
+        pays.push({ id:uid("capital"), createdAt:now, direction:"out", amount:take, date:date, accountId:acct, kind:"distribution", distributionId:d.id, memberId:memberId, memberName:m.name, share:m.share, reference:d.reference||"", note:"Dividend owed — "+m.name+" ("+m.share+"%)" });
+      });
+      ui.lastAccount=acct;
+      commit(function(data){ if(!Array.isArray(data.capital)) data.capital=[]; pays.forEach(function(x){ data.capital.push(x); }); },
+        "Paid "+money(amt)+" to "+m.name+"."+(m.owed-amt>0.004?" Still owed: "+money(num(m.owed-amt))+".":""));
+    });
+  }
   function deleteDistribution(id){
     var d=distributionsList().find(function(x){ return x.id===id; }); if(!d) return;
-    if(!confirm("Delete the "+money(d.total)+" distribution of "+fmtDate(d.date)+"? Cash goes back up by that amount.")) return;
-    runDelete(function(data){ data.capital=(data.capital||[]).filter(function(c){ return c.distributionId!==id; }); }, "Distribution deleted.");
+    if(!confirm("Delete the "+money(d.total)+" dividend of "+fmtDate(d.date)+(d.paid?"? Cash goes back up by the "+money(d.paid)+" paid.":"?"))) return;
+    runDelete(function(data){
+      data.capital=(data.capital||[]).filter(function(c){ return c.distributionId!==id; });
+      var m=data.settings&&data.settings.members; if(m&&Array.isArray(m.declarations)) m.declarations=m.declarations.filter(function(x){ return x.id!==id; });
+    }, "Dividend deleted.");
   }
+
   // A members' resolution approving the payout, on the letterhead, for signing.
   function resolutionParts(d){
     var co=company(), pos=memberPosition(), cfg=pos.cfg;
