@@ -8,6 +8,7 @@
 //   POST   /v2/applications/:id/submit           hand in → { trackToken }         X-Upload-Token
 //   POST   /v2/track                             { reference, phone } or { trackToken } → status
 //   PUT    /v2/track/:id/files/:kind             upload a requested document      X-Track-Token
+//   GET    /v2/letters                           a letter of demand              X-Letter-Token
 //   GET    /v2/track/:id/statement               the Pre-Agreement Statement      X-Track-Token
 //   POST   /v2/track/:id/accept                  { name } accept the statement    X-Track-Token
 //   PUT    /v2/track/:id/bank                    bank details and address         X-Track-Token
@@ -27,6 +28,8 @@
 //   POST   /v2/admin/push/unsubscribe               { endpoint }
 //   POST   /v2/admin/push/test                      sends a test to your devices
 //   POST   /v2/admin/applications/:id/whatsapp-sent  staff confirm the applicant was told
+//   POST   /v2/admin/letters                        { html, loanRef, clientName, amount, payBy } → { link }  letter of demand
+//   GET    /v2/admin/letters[?loanRef=]             letters sent, and when each was opened
 //   POST   /v2/admin/applications/:id/statement     { html, total, due, validUntil } → { link }  issue the Pre-Agreement Statement
 //   PUT    /v2/admin/applications/:id/bank          staff enter or correct the bank details
 //   POST   /v2/admin/applications/:id/agreement     { html, total, due } → { link }  send the agreement for signing
@@ -94,6 +97,7 @@ async function route(request, env, ctx) {
   if (path === "/v2/track" && m === "POST") return track(request, env);
   if ((p = path.match(/^\/v2\/track\/(QSA-\d{4}-\d{4,5})\/files\/([a-z]+)$/)) && m === "PUT") return uploadRequestedFile(request, env, p[1], p[2], ctx);
   if ((p = path.match(/^\/v2\/track\/(QSA-\d{4}-\d{4,5})\/statement$/)) && m === "GET") return readStatement(request, env, p[1]);
+  if (path === "/v2/letters" && m === "GET") return readLetter(request, env);
   if ((p = path.match(/^\/v2\/track\/(QSA-\d{4}-\d{4,5})\/accept$/)) && m === "POST") return acceptStatement(request, env, p[1], ctx);
   if ((p = path.match(/^\/v2\/track\/(QSA-\d{4}-\d{4,5})\/bank$/)) && m === "PUT") return saveBankApplicant(request, env, p[1], ctx);
   if ((p = path.match(/^\/v2\/track\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "GET") return readAgreementApplicant(request, env, p[1]);
@@ -114,6 +118,8 @@ async function route(request, env, ctx) {
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/affordability$/)) && m === "PUT") return saveAffordability(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/whatsapp-sent$/)) && m === "POST") return whatsappSent(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/statement$/)) && m === "POST") return issueStatement(request, env, staff, p[1]);
+    if (path === "/v2/admin/letters" && m === "POST") return issueLetter(request, env, staff);
+    if (path === "/v2/admin/letters" && m === "GET") return listLetters(request, env, staff);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/bank$/)) && m === "PUT") return saveBankStaff(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "POST") return issueAgreement(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "GET") return readAgreementStaff(request, env, staff, p[1]);
@@ -641,6 +647,51 @@ async function signAgreement(request, env, id, ctx) {
   await event(env, id, "applicant", "agreement_signed", { ip, ua: (request.headers.get("User-Agent") || "").slice(0, 200) });
   await laterStep(ctx, notifyStaff(env, { title: "Agreement signed " + id, body: (app.full_name || "The applicant") + " signed the loan agreement. Ready to pay out.", url: "/?app=" + id, tag: id + "-signed" }));
   return json(request, env, { ok: true, signedAt: t });
+}
+
+// ---- letters of demand ------------------------------------------------------------
+// For any loan in the book (online or entered by hand), so they aren't tied to
+// an application: each letter has its own private link.
+const LETTER_DAYS = 60;
+async function issueLetter(request, env, staff) {
+  const body = await request.json().catch(() => ({}));
+  const html = String(body.html || "");
+  if (badHtml(html)) throw new HttpError(400, "That letter couldn't be saved.");
+  const loanRef = String(body.loanRef || "").trim().slice(0, 40);
+  if (!/^[A-Z]{2,4}-[A-Z0-9-]{2,30}$/.test(loanRef)) throw new HttpError(400, "Which loan is this letter for?");
+  const id = makeId(), token = makeToken(), t = now();
+  const key = `letters/${id}.html`;
+  await env.DOCS.put(key, html, { httpMetadata: { contentType: "text/html; charset=utf-8" } });
+  const cents = Math.round(Number(body.amount) * 100);
+  await env.DB.prepare(
+    `INSERT INTO letters (id, token_hash, r2_key, loan_ref, client_name, amount_cents, pay_by, created_by, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(id, await sha256Hex(token), key, loanRef, String(body.clientName || "").slice(0, 120) || null,
+    Number.isFinite(cents) ? cents : null, /^\d{4}-\d{2}-\d{2}$/.test(String(body.payBy || "")) ? body.payBy : null,
+    staff.email, t, new Date(Date.now() + LETTER_DAYS * 86_400_000).toISOString()).run();
+  return json(request, env, { id, link: (env.PUBLIC_SITE || "https://quickserve.group") + "/letter#" + token, days: LETTER_DAYS, createdAt: t }, 201);
+}
+async function readLetter(request, env) {
+  const token = String(request.headers.get("X-Letter-Token") || "");
+  if (token.length < 20) throw new HttpError(404, "This letter link isn't valid.");
+  const row = await env.DB.prepare(`SELECT * FROM letters WHERE token_hash = ?`).bind(await sha256Hex(token)).first();
+  if (!row) {
+    await rateLimit(env, "letterbad:" + clientIp(request), 60, 3600);
+    throw new HttpError(404, "This letter link isn't valid.");
+  }
+  if (row.expires_at < now()) throw new HttpError(410, "This letter link has expired. WhatsApp us for a copy.");
+  const object = await env.DOCS.get(row.r2_key);
+  if (!object) throw new HttpError(404, "This letter link isn't valid.");
+  if (!row.viewed_at) await env.DB.prepare(`UPDATE letters SET viewed_at = ? WHERE id = ? AND viewed_at IS NULL`).bind(now(), row.id).run();
+  return json(request, env, { html: await object.text(), loanRef: row.loan_ref, sentAt: row.created_at });
+}
+async function listLetters(request, env, staff) {
+  const loanRef = new URL(request.url).searchParams.get("loanRef") || "";
+  const q = loanRef
+    ? env.DB.prepare(`SELECT id, loan_ref, client_name, amount_cents, pay_by, created_by, created_at, viewed_at FROM letters WHERE loan_ref = ? ORDER BY created_at DESC`).bind(loanRef)
+    : env.DB.prepare(`SELECT id, loan_ref, client_name, amount_cents, pay_by, created_by, created_at, viewed_at FROM letters ORDER BY created_at DESC LIMIT 500`);
+  const { results } = await q.all();
+  return json(request, env, { letters: results });
 }
 
 // ---- staff ---------------------------------------------------------------------
