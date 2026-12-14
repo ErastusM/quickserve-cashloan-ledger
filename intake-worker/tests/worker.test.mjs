@@ -11,7 +11,7 @@ import { normalisePhone, sniffMime, validateApplication, loanCost, yymm, formatR
 // ---- fakes ---------------------------------------------------------------------
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
+  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql", "0009_letters.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
   const stmt = (sql, args = []) => ({
     bind: (...a) => stmt(sql, a),
     first: async () => db.prepare(sql).get(...args) ?? null,
@@ -507,6 +507,35 @@ test("after approval: accept the statement, give bank details, sign the agreemen
   const types = log.events.map((e) => e.type);
   for (const t of ["statement_accepted", "bank_details_saved", "agreement_issued", "agreement_viewed", "agreement_signed"]) assert.ok(types.includes(t), t);
   assert.equal(log.events.find((e) => e.type === "bank_details_saved").detail.last4, "4567");
+});
+
+test("letters of demand: staff send one, the client opens it from a private link", async () => {
+  const env = makeEnv();
+  const html = "<!doctype html><html><body><h1>Letter of demand</h1></body></html>";
+  const send = (b, h = staff) => call(env, "POST", "/v2/admin/letters", { headers: h, body: b });
+  assert.equal((await send({ html, loanRef: "QSL-2611-0137" }, { Authorization: "Bearer stranger-session" })).status, 403);
+  assert.equal((await send({ html: "<!doctype html><img src=x onerror=alert(1)>", loanRef: "QSL-2611-0137" })).status, 400);
+  assert.equal((await send({ html, loanRef: "" })).status, 400);
+  const r = await send({ html, loanRef: "QSL-2611-0137", clientName: "Ndapewa Shikongo", amount: 2600, payBy: "2026-12-21" });
+  assert.equal(r.status, 201);
+  const { link } = await r.json();
+  assert.match(link, /^https:\/\/quickserve\.group\/letter#[A-Za-z0-9_-]{40,}$/);
+  const token = link.split("#")[1];
+  const list = async () => (await (await call(env, "GET", "/v2/admin/letters?loanRef=QSL-2611-0137", { headers: staff })).json()).letters;
+  assert.equal((await list())[0].viewed_at, null);
+  const got = await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": token } });
+  assert.equal(got.status, 200);
+  assert.equal((await got.json()).html, html);
+  const l = (await list())[0];
+  assert.ok(l.viewed_at, "opening is recorded");
+  assert.equal(l.amount_cents, 260000);
+  assert.equal(l.pay_by, "2026-12-21");
+  assert.equal(l.created_by, "staff@quickserve.group");
+  // wrong or missing tokens, and expired letters
+  assert.equal((await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": "x".repeat(43) } })).status, 404);
+  assert.equal((await call(env, "GET", "/v2/letters")).status, 404);
+  env.DB.raw.prepare("UPDATE letters SET expires_at = '2000-01-01T00:00:00Z'").run();
+  assert.equal((await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": token } })).status, 410);
 });
 
 test("CORS only answers the website and the admin console", async () => {

@@ -2720,6 +2720,7 @@ body.doc-open{overflow:hidden}
       + (paidMsg?'<a class="btn ghost sm" id="dlPaidMsg" href="'+esc(paidMsg)+'" target="_blank" rel="noopener">Tell client it’s paid</a>':'')
       + (remind?'<a class="btn ghost sm" id="dlRemind" href="'+esc(remind)+'" target="_blank" rel="noopener">WhatsApp reminder</a>':'')
       + (isOpen?'<button class="btn ghost sm" id="dlContact">Log contact</button>':'')
+      + (r.status==="overdue"?'<button class="btn ghost sm" id="dlDemand">Letter of demand</button>':'')
       + '<button class="btn ghost sm" id="dlAgree">Loan agreement</button>'
       + '<button class="btn '+(r.status==="paid"?'':'ghost ')+'sm" id="dlPaidUp">Paid-up letter</button>'
       + '<button class="btn ghost sm" id="dlEdit">Edit</button>'
@@ -2727,6 +2728,7 @@ body.doc-open{overflow:hidden}
       + (r.status==="written-off"?'<button class="btn ghost sm" id="dlReopen">Reopen</button>':'')
       + '<button class="btn ghost sm danger" id="dlDelete">Delete</button>'
       + '</div>'
+      + '<div id="dlLetters" style="font-size:12.5px;color:var(--muted);margin:-4px 0 8px"></div>'
       + '<div class="dsect">Terms</div>'
       + frow("Principal", money(l.principal), "num")
       + frow("Interest rate", (num(l.interestRate))+"%", "num")
@@ -2785,6 +2787,8 @@ body.doc-open{overflow:hidden}
     var dro=$("dlReopen"); if(dro) dro.addEventListener("click",function(){ setLoanStatus(id,"active"); });
     var dpu=$("dlPaidUp"); if(dpu) dpu.addEventListener("click",function(){ openPaidUpLetter(id); });
     var dag=$("dlAgree"); if(dag) dag.addEventListener("click",function(){ openAgreement(id); });
+    var ddm=$("dlDemand"); if(ddm) ddm.addEventListener("click",function(){ openDemandLetter(id); });
+    showLettersSent(l);
     $("dlEdit").addEventListener("click",function(){ openLoanForm(l); });
     $("dlDelete").addEventListener("click",function(){ deleteLoan(id); });
     Array.prototype.forEach.call($("drawerBody").querySelectorAll("[data-pdel]"),function(b){ b.addEventListener("click",function(){ deletePayment(b.getAttribute("data-pdel"), id); }); });
@@ -2896,7 +2900,7 @@ body.doc-open{overflow:hidden}
   }
 
   // ---- collections: contact log and promises to pay ----
-  var CONTACT_METHODS=["Call","WhatsApp","SMS","Visit","Other"];
+  var CONTACT_METHODS=["Call","WhatsApp","SMS","Visit","Letter of demand","Other"];
   function loanCollections(l){ return Array.isArray(l.collections)?l.collections:[]; }
   function paidSince(loanId, iso){ return num((state.payments||[]).filter(function(p){ return p.loanId===loanId && String(p.date||"")>=String(iso||""); }).reduce(function(s,p){ return s+num(p.amount); },0)); }
   // The latest promise on a loan and whether it was kept.
@@ -2970,7 +2974,7 @@ body.doc-open{overflow:hidden}
             +'<td class="num">'+fmtDate(r.loan.dueDate)+'<div style="font-size:11.5px;color:'+(dl>0?"var(--bad)":"var(--muted)")+'">'+(dl>0?dl+" day"+(dl===1?"":"s")+" late":(du===0?"due today":"in "+du+" day"+(du===1?"":"s")))+'</div></td>'
             +'<td>'+(lc?fmtDate(lc.date)+' · '+esc(lc.method)+(lc.note?'<div style="font-size:11.5px;color:var(--muted);max-width:260px">'+esc(lc.note)+'</div>':''):'<span style="color:var(--muted)">Never</span>')+'</td>'
             +'<td>'+promiseCell(p)+'</td>'
-            +'<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-clog="'+esc(r.loan.id)+'">Log contact</button> '+(wa?'<a class="btn ghost sm" href="'+esc(wa)+'" target="_blank" rel="noopener" data-stop="1">WhatsApp</a> ':'')+'<button class="btn sm" data-cpay="'+esc(r.loan.id)+'">Payment</button></td></tr>';
+            +'<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-clog="'+esc(r.loan.id)+'">Log contact</button> '+(r.status==="overdue"?'<button class="btn ghost sm" data-cdemand="'+esc(r.loan.id)+'">Letter of demand</button> ':'')+(wa?'<a class="btn ghost sm" href="'+esc(wa)+'" target="_blank" rel="noopener" data-stop="1">WhatsApp</a> ':'')+'<button class="btn sm" data-cpay="'+esc(r.loan.id)+'">Payment</button></td></tr>';
         }).join("") || '<tr><td colspan="6" class="empty">Nothing here — no loans in this list.</td></tr>')
       + '</tbody></table></div></div>';
     c.innerHTML=h;
@@ -2979,6 +2983,7 @@ body.doc-open{overflow:hidden}
     wireRows(c,"cloan",openLoan);
     Array.prototype.forEach.call(c.querySelectorAll("[data-clog]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openContactForm(b.getAttribute("data-clog")); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-cpay]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openPaymentForm(b.getAttribute("data-cpay")); }); });
+    Array.prototype.forEach.call(c.querySelectorAll("[data-cdemand]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openDemandLetter(b.getAttribute("data-cdemand")); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-stop]"),function(a){ a.addEventListener("click",function(ev){ ev.stopPropagation(); }); });
   }
 
@@ -4206,6 +4211,87 @@ body.doc-open{overflow:hidden}
       if(!m){ toast("Couldn't open the agreement.","err"); return; }
       var css=m[1].replace(/@page\{[^}]*\}/,"");
       showDocument({ title:"Loan agreement — "+a.full_name, css:css, sheet:m[2].replace(/^<div class="doc">|<\/div>$/g,""), note:r.signed?"Signed "+fmtDate(String(r.signedAt).slice(0,10)):"Not signed yet" });
+    });
+  }
+
+  // ---- letter of demand (overdue loans) ----
+  // Matches the agreement: a written demand, then handover to a collector or
+  // attorney; no late fees or default interest. Sent as a private link on
+  // WhatsApp (the client can read and save it), or printed.
+  function addBusinessDays(iso, n){
+    var d=new Date(iso+"T00:00:00"), left=n;
+    while(left>0){ d.setDate(d.getDate()+1); var w=d.getDay(); if(w!==0&&w!==6) left--; }
+    return d.getFullYear()+"-"+pad2(d.getMonth()+1)+"-"+pad2(d.getDate());
+  }
+  function letterRef(l){ return l.applicationRef||loanRef(l); }
+  function openDemandLetter(loanId){
+    var r=rows.find(function(x){ return x.loan.id===loanId; }); if(!r) return;
+    closeDrawer();
+    var body='<p style="font-size:12.5px;color:var(--muted);margin:0 0 12px">'+esc(clientName(r.loan.clientId))+' · '+money(r.outstanding)+' owed · due '+fmtDate(r.loan.dueDate)+' ('+daysLate(r)+' days late)</p>'
+      +'<div class="field"><label>Pay by</label><input id="f_lpay" type="date" value="'+addBusinessDays(todayISO(),5)+'"></div>'
+      +'<p style="font-size:12.5px;color:var(--muted);margin:4px 0 0">Five business days, as your loan agreement says. The letter adds no late fees or interest.</p><div class="formerr" id="f_err"></div>';
+    openModal("Letter of demand", body, "Show letter", function(){
+      var payBy=fval("f_lpay");
+      if(!payBy||payBy<=todayISO()){ ferr("Pick a pay-by date after today."); return; }
+      closeModal(); trimmedSignature().then(function(sig){
+        var doc=demandLetterParts(r, payBy, sig);
+        doc.sendLabel="Send to client on WhatsApp";
+        doc.send=function(btn){ sendDemandLetter(r, payBy, doc, btn); };
+        showDocument(doc);
+      });
+    });
+  }
+  function demandLetterParts(r, payBy, sig){
+    var co=company(), l=r.loan, cl=client(l.clientId)||{}, M=function(n){ return esc(money(n)); }, ref=letterRef(l);
+    var sheet='<div class="sheet pas">'
+      +'<div class="head"><div>'+logoSvg()+'</div><div class="biz">'+letterBizLines(co).join("")+'</div></div>'
+      +'<h1>Letter of demand</h1><p class="sub">'+esc(fmtLong(todayISO()))+' · Reference '+esc(ref)+'</p>'
+      +'<table class="four">'+docRow2("To",'<strong>'+esc(cl.name||"")+'</strong>',"ID or passport",esc(cl.nationalId||"—"))
+        +docRow2("Cellphone",esc(cl.phone||"—"),"Address",esc(cl.address||"—"))+'</table>'
+      +'<p>Dear '+esc(firstName(cl.name)||"client")+',</p>'
+      +'<p>Your payday loan was due on <strong>'+esc(fmtLong(l.dueDate))+'</strong> and has not been paid in full. It is now <strong>'+daysLate(r)+' days overdue</strong>.</p>'
+      +'<h2>1. Your loan</h2>'
+      +'<table>'+docLine("A","Amount lent to you, paid out on "+esc(fmtLong(l.issueDate)),M(l.principal))
+        +docLine("B","Finance charge (as in your agreement)",M(r.rev))
+        +docLine("C","Total you had to repay on "+esc(fmtLong(l.dueDate))+" (A + B)",M(r.totalDue))
+        +docLine("D","Paid so far",M(r.paid))
+        +docLine("E","Amount you owe now (C − D)",M(r.outstanding),1)+'</table>'
+      +'<h2>2. Our demand</h2>'
+      +'<p>We demand that you pay <strong>'+M(r.outstanding)+'</strong> on or before <strong>'+esc(fmtLong(payBy))+'</strong>. We add no late fees or default interest: this is all you owe.</p>'
+      +'<h2>3. How to pay</h2>'
+      +'<p>Pay in cash at our office (get a receipt) or by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
+      +'<h2>4. If you do not pay by '+esc(fmtLong(payBy))+'</h2>'
+      +'<p>We will hand your account to a collector or attorney to recover the amount owed. Any legal costs are payable only as a court allows. We may also report this overdue amount to a registered credit bureau, as you agreed when you applied (privacy notice, section 9). A bad credit record can make it harder for you to get credit.</p>'
+      +'<h2>5. Can’t pay it all?</h2>'
+      +'<p>Contact us <strong>before '+esc(fmtLong(payBy))+'</strong> on '+esc(co.cell)+' to agree a written payment arrangement. If you have already paid, send us the proof and ignore this letter.</p>'
+      +'<div class="sigrow two">'+sigCol(sig, co.officer, 'For '+esc(co.tradingAs||co.legalName)+(co.officerCapacity?' · '+esc(co.officerCapacity):''))+'<div></div><div class="stampc">'+stampSvg(co)+'</div></div>'
+      +'</div>';
+    return { title:"Letter of demand — "+(cl.name||ref), css:onePageCss(), sheet:sheet };
+  }
+  function sendDemandLetter(r, payBy, doc, btn){
+    var l=r.loan, cl=client(l.clientId)||{}, ref=letterRef(l);
+    var w=null; try{ w=window.open("about:blank","_blank"); }catch(e){}
+    btn.disabled=true; btn.textContent="Saving…";
+    appApi("POST","/v2/admin/letters",{ html:standalonePage(doc), loanRef:ref, clientName:cl.name||"", amount:r.outstanding, payBy:payBy }).then(function(res){
+      btn.disabled=false; btn.textContent="Send again";
+      if(!res._ok){ if(w) w.close(); toast(res.error||"Couldn't save the letter.","err"); return; }
+      var text="Hello "+firstName(cl.name)+", this is QuickServe Cashloan. Your loan "+ref+" was due on "+fmtLong(l.dueDate)+" and "+money(r.outstanding)+" is still owed.\n\n"
+        +"Please read your letter of demand: "+res.link+"\n\n"
+        +"Pay "+money(r.outstanding)+" by "+fmtLong(payBy)+", or contact us before then to agree a payment arrangement.";
+      var phone=waPhone(cl.phone||"");
+      var link=phone?"https://wa.me/"+phone+"?text="+encodeURIComponent(text):"https://wa.me/?text="+encodeURIComponent(text);
+      if(w) w.location.href=link; else window.open(link,"_blank");
+      var rec={ id:uid("contact"), date:todayISO(), method:"Letter of demand", note:"Letter of demand sent on WhatsApp: pay "+money(r.outstanding)+" by "+fmtDate(payBy), promiseDate:"", promiseAmount:0, by:(session()||{}).email||"", createdAt:new Date().toISOString() };
+      commit(function(data){ var x=data.loans.find(function(y){ return y.id===l.id; }); if(!x) return; if(!Array.isArray(x.collections)) x.collections=[]; x.collections.push(rec); }, "Letter saved. WhatsApp is open with the link.");
+      closeDocument();
+    });
+  }
+  // In the loan drawer: letters sent for this loan, and whether they were opened.
+  function showLettersSent(l){
+    var box=$("dlLetters"); if(!box) return;
+    appApi("GET","/v2/admin/letters?loanRef="+encodeURIComponent(letterRef(l))).then(function(res){
+      var b=$("dlLetters"); if(!b||!res._ok||!(res.letters||[]).length) return;
+      b.innerHTML=res.letters.map(function(x){ return 'Letter of demand sent '+esc(fmtDate(String(x.created_at).slice(0,10)))+(x.pay_by?' · pay by '+esc(fmtDate(x.pay_by)):'')+' · '+(x.viewed_at?'<b style="color:var(--good)">opened '+esc(fmtDate(String(x.viewed_at).slice(0,10)))+'</b>':'not opened yet'); }).join("<br>");
     });
   }
 

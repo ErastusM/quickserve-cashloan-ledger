@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!--#head-->
+<title>Your letter — QuickServe Cashloan</title>
+<meta name="description" content="A letter from QuickServe Cashloan about your loan.">
+<meta name="robots" content="noindex">
+</head>
+<body>
+<!--#header-->
+<main class="wrap" style="padding-top:24px;padding-bottom:48px;color:var(--desk-ink)">
+  <div style="max-width:820px;margin:0 auto">
+    <h1 class="display" style="font-size:clamp(40px,9vw,64px)">Your letter</h1>
+    <p id="lMsg" style="color:var(--desk-soft);margin:6px 0 0">Opening your letter…</p>
+    <div id="lBar" hidden style="display:flex;gap:10px;flex-wrap:wrap;margin:14px 0">
+      <button type="button" class="btn btn-leaf" id="lPrint" style="min-height:44px">Print / save as PDF</button>
+      <a class="btn" href="https://wa.me/264812819840" style="min-height:44px;background:transparent;color:var(--desk-ink);border:2px solid var(--desk-ink);box-shadow:none">WhatsApp us</a>
+    </div>
+    <div id="lBox" style="background:#fff;box-shadow:0 2px 14px rgba(0,0,0,.2);overflow:hidden;margin:0 auto" hidden></div>
+  </div>
+</main>
+<!--#footer-->
+<script src="/common.js?v=__BUILD__"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var m = location.hash.match(/^#([A-Za-z0-9_-]{20,})$/);
+  if (!m) { $("lMsg").textContent = "This link isn’t complete. Open it again from our WhatsApp message, or WhatsApp us on +264 81 281 9840."; return; }
+  var token = m[1];
+  // The letter shows in a frame that can't run scripts, scaled to fit the screen.
+  var PAGE_W = 794;
+  function fit() {
+    var f = $("lBox").firstChild; if (!f) return;
+    var w = Math.min(PAGE_W, $("lBox").parentNode.clientWidth), k = w / PAGE_W;
+    var h = f.contentDocument && f.contentDocument.documentElement ? f.contentDocument.documentElement.scrollHeight : 1123;
+    f.style.height = h + "px"; f.style.transform = "scale(" + k + ")";
+    $("lBox").style.width = w + "px"; $("lBox").style.height = Math.ceil(h * k) + "px";
+  }
+  var x = new XMLHttpRequest();
+  x.open("GET", QS.API + "/v2/letters");
+  x.setRequestHeader("X-Letter-Token", token);
+  x.onload = function () {
+    var j = {}; try { j = JSON.parse(x.responseText); } catch (e) {}
+    if (x.status !== 200 || !j.html) { $("lMsg").textContent = j.error || "This letter didn’t open. WhatsApp us on +264 81 281 9840."; return; }
+    var f = document.createElement("iframe");
+    f.setAttribute("sandbox", "allow-same-origin allow-modals");
+    f.setAttribute("title", "Letter from QuickServe Cashloan");
+    f.style.cssText = "border:0;display:block;width:" + PAGE_W + "px;transform-origin:0 0";
+    f.onload = fit;
+    $("lBox").appendChild(f); f.srcdoc = j.html;
+    $("lBox").hidden = false; $("lBar").hidden = false;
+    $("lMsg").textContent = "Read it below. You can print it or save it as a PDF.";
+  };
+  x.onerror = function () { $("lMsg").textContent = "Check your connection and try again."; };
+  x.send();
+  $("lPrint").onclick = function () { var f = $("lBox").firstChild; if (f) { try { f.contentWindow.focus(); f.contentWindow.print(); } catch (e) { window.print(); } } };
+  window.addEventListener("resize", fit);
+})();
+</script>
+</body>
+</html>

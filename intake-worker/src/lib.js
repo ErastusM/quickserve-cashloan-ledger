@@ -19,7 +19,7 @@ export function corsHeaders(request, env) {
   const origin = allowedOrigin(request, env);
   const h = {
     "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization,Content-Type,X-Upload-Token,X-Track-Token",
+    "Access-Control-Allow-Headers": "Authorization,Content-Type,X-Upload-Token,X-Track-Token,X-Letter-Token",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
