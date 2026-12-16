@@ -538,6 +538,50 @@ test("letters of demand: staff send one, the client opens it from a private link
   assert.equal((await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": token } })).status, 410);
 });
 
+test("payment arrangements: the client signs the letter on its private link", async () => {
+  const env = makeEnv();
+  const mark = "<!--BORROWER-SIGNATURE-->";
+  const html = `<!doctype html><html><body><h1>Payment arrangement</h1><div>${mark}</div></body></html>`;
+  const send = (b) => call(env, "POST", "/v2/admin/letters", { headers: staff, body: b });
+  const base = { loanRef: "QSL-0128", clientName: "Panduleni Shaduka", amount: 19500, kind: "arrangement", requireSignature: true };
+  assert.equal((await send({ ...base, html: "<!doctype html><p>no place to sign</p>" })).status, 400);
+  assert.equal((await send({ ...base, html: html + mark })).status, 400, "only one signature place");
+  const r = await send({ ...base, html });
+  assert.equal(r.status, 201);
+  const token = (await r.json()).link.split("#")[1];
+  const h = { "X-Letter-Token": token };
+  const first = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(first.kind, "arrangement");
+  assert.equal(first.canSign, true);
+  assert.equal(first.signed, false);
+  const sigPng = "data:image/png;base64," + "iVBORw0KGgo".padEnd(600, "A");
+  const sign = (b, hh = h) => call(env, "POST", "/v2/letters/sign", { headers: hh, body: b });
+  assert.equal((await sign({ name: "Someone Else", agree: true, signature: sigPng })).status, 400);
+  assert.equal((await sign({ name: "Panduleni Shaduka", agree: false, signature: sigPng })).status, 400);
+  assert.equal((await sign({ name: "Panduleni Shaduka", agree: true, signature: "data:image/png;base64,xx" })).status, 400);
+  assert.equal((await sign({ name: "Panduleni Shaduka", agree: true, signature: sigPng }, { "X-Letter-Token": "x".repeat(43) })).status, 404);
+  const ok = await sign({ name: "panduleni  shaduka", agree: true, signature: sigPng });
+  assert.equal(ok.status, 200);
+  const signedAt = (await ok.json()).signedAt;
+  assert.ok(signedAt);
+  const again = await sign({ name: "Panduleni Shaduka", agree: true, signature: sigPng });
+  assert.equal(again.status, 200, "signing twice is harmless");
+  assert.equal((await again.json()).signedAt, signedAt);
+  const after = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(after.canSign, false);
+  assert.equal(after.signedAt, signedAt);
+  assert.ok(!after.html.includes(mark));
+  assert.match(after.html, /Signed electronically by panduleni shaduka/);
+  const list = (await (await call(env, "GET", "/v2/admin/letters?loanRef=QSL-0128", { headers: staff })).json()).letters;
+  assert.equal(list[0].kind, "arrangement");
+  assert.equal(list[0].signed_at, signedAt);
+  // a letter of demand can't be signed
+  const d = await send({ html, loanRef: "QSL-0128", clientName: "Panduleni Shaduka" });
+  const dt = (await d.json()).link.split("#")[1];
+  assert.equal((await (await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": dt } })).json()).canSign, false);
+  assert.equal((await sign({ name: "Panduleni Shaduka", agree: true, signature: sigPng }, { "X-Letter-Token": dt })).status, 409);
+});
+
 test("CORS only answers the website and the admin console", async () => {
   const env = makeEnv();
   const ok = await call(env, "OPTIONS", "/v2/applications", { headers: { Origin: "https://admin.quickserve.group" } });
