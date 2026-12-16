@@ -75,7 +75,9 @@
   }
   Object.keys(st.d).forEach(function (k) { if (form.elements[k] && k !== "idType") form.elements[k].value = st.d[k]; });
   drawIdType();
-  form.addEventListener("change", function (e) { if (e.target.name === "idType") { st.d.idType = e.target.value; save(); drawIdType(); } });
+  form.addEventListener("change", function (e) { if (e.target.name === "idType") { st.d.idType = e.target.value; save(); drawIdType(); } if (e.target.name === "knowsStaff") { st.d.knowsStaff = e.target.value; save(); drawKnows(); } });
+  function drawKnows() { $("knowsWho").hidden = st.d.knowsStaff !== "yes"; }
+  drawKnows();
   form.addEventListener("input", function (e) {
     if (!e.target.name) return;
     st.d[e.target.name] = e.target.value; save();
@@ -88,7 +90,7 @@
       var msg = errs[f.dataset.f] || "";
       f.classList.toggle("bad", Boolean(msg));
       f.querySelector(".err").textContent = msg;
-      if (msg && !first) first = f.querySelector("input");
+      if (msg && !first) first = f.querySelector("input, select");
     });
     if (first) first.focus();
   }
@@ -245,7 +247,7 @@
   function saveDetails() {
     alertOff(2);
     var missing = {};
-    ["fullName", "nationalId", "phone", "employer", "payday", "netIncome", "kinName", "kinPhone"].concat(st.d.idType === "passport" ? ["nationality"] : []).forEach(function (k) {
+    ["fullName", "nationalId", "phone", "employer", "payday", "netIncome", "kinName", "kinPhone", "knowsStaff"].concat(st.d.idType === "passport" ? ["nationality"] : []).concat(st.d.knowsStaff === "yes" ? ["knowsStaffWho"] : []).forEach(function (k) {
       if (!String(st.d[k] || "").trim()) missing[k] = "This is needed.";
     });
     if (Object.keys(missing).length) return fieldErrors(missing);

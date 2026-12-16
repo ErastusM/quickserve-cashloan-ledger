@@ -78,6 +78,9 @@
           <label class="field" data-f="kinPhone"><span class="label">2.11 Their number</span><input name="kinPhone" type="tel" inputmode="tel" required><span class="err"></span></label>
         </div>
         <p class="fine">We only contact your next of kin if we can’t reach you. We never tell them about your loan.</p>
+        <label class="field" data-f="knowsStaff"><span class="label">2.12 Do you know anyone who owns or works at QuickServe?</span><select name="knowsStaff" required style="width:100%;min-height:48px;border:2px solid var(--ink);background:#fff;padding:0 10px"><option value="">Choose</option><option value="no">No</option><option value="yes">Yes</option></select><span class="err"></span></label>
+        <label class="field" data-f="knowsStaffWho" id="knowsWho" hidden><span class="label">2.13 Who, and how do you know them?</span><input name="knowsStaffWho" placeholder="e.g. my cousin, the owner"><span class="err"></span></label>
+        <p class="fine">Everyone gets the same checks and the same terms. Knowing someone here never speeds up or changes a decision.</p>
         <div class="ts" id="ts2"></div>
         <p class="alert" id="alert2" role="alert" hidden></p>
       </form>

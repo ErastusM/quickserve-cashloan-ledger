@@ -11,7 +11,7 @@ import { normalisePhone, sniffMime, validateApplication, loanCost, yymm, formatR
 // ---- fakes ---------------------------------------------------------------------
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql", "0009_letters.sql", "0010_letter_signing.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
+  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql", "0009_letters.sql", "0010_letter_signing.sql", "0011_connected.sql", "0012_arrangement_proposals.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
   const stmt = (sql, args = []) => ({
     bind: (...a) => stmt(sql, a),
     first: async () => db.prepare(sql).get(...args) ?? null,
@@ -538,6 +538,56 @@ test("letters of demand: staff send one, the client opens it from a private link
   assert.equal((await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": token } })).status, 410);
 });
 
+test("proposed arrangements: the client enters the dates and signs; QuickServe accepts or declines", async () => {
+  const env = makeEnv();
+  const html = `<!doctype html><html><body><h1>Payment arrangement</h1><!--PAYMENT-PLAN--><p>[The client enters the dates]</p><!--/PAYMENT-PLAN--><div><!--BORROWER-SIGNATURE--></div><div><!--LENDER-DECISION-->[QuickServe accepts]<!--/LENDER-DECISION--></div></body></html>`;
+  const send = (b) => call(env, "POST", "/v2/admin/letters", { headers: staff, body: b });
+  const base = { loanRef: "QSL-0128", clientName: "Panduleni Shaduka", amount: 19500, kind: "arrangement", requireSignature: true, clientPlan: true, principal: 15000, charges: 4500 };
+  assert.equal((await send({ ...base, html: html.replace("<!--/PAYMENT-PLAN-->", "") })).status, 400, "needs the plan's place");
+  const r = await send({ ...base, html });
+  assert.equal(r.status, 201);
+  const { id, link } = await r.json();
+  const h = { "X-Letter-Token": link.split("#")[1] };
+  const first = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(first.clientPlan, true); assert.equal(first.principal, 15000); assert.equal(first.charges, 4500); assert.equal(first.canSign, true);
+  const sigPng = "data:image/png;base64," + "iVBORw0KGgo".padEnd(600, "A");
+  const day = (n) => new Date(Date.now() + 2 * 3600_000 + n * 86_400_000).toISOString().slice(0, 10);
+  const sign = (plan) => call(env, "POST", "/v2/letters/sign", { headers: h, body: { name: "Panduleni Shaduka", agree: true, signature: sigPng, plan } });
+  let e = await sign({ instalments: [{ date: day(6), amount: 14000 }], chargeDate: day(20) });
+  assert.equal(e.status, 400); assert.match((await e.json()).error, /must add up to N\$ 15,000\.00/);
+  e = await sign({ instalments: [{ date: day(0), amount: 15000 }], chargeDate: day(20) });
+  assert.match((await e.json()).error, /after today/);
+  e = await sign({ instalments: [{ date: day(6), amount: 15000 }], chargeDate: day(3) });
+  assert.match((await e.json()).error, /finance charge/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept" } })).status, 409, "nothing to accept yet");
+  // principal on the 22nd, the finance charge later
+  const ok = await sign({ instalments: [{ date: day(6), amount: 15000 }], chargeDate: day(37) });
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).proposal, [{ date: day(6), amount: 15000, kind: "principal" }, { date: day(37), amount: 4500, kind: "charge" }]);
+  const after = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(after.canSign, false); assert.equal(after.decision, null);
+  assert.match(after.html, /Capital \(amount lent\)[\s\S]*N\$ 15,000\.00[\s\S]*Remaining finance charge[\s\S]*N\$ 4,500\.00/);
+  assert.doesNotMatch(after.html, /The client enters the dates/);
+  assert.match(after.html, /\[QuickServe accepts\]/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept", lenderHtml: "<img onerror=x>" } })).status, 400);
+  const acc = await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept", lenderHtml: "<b>LENDER-SIG</b>" } });
+  assert.equal(acc.status, 200);
+  const final = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(final.decision, "accepted");
+  assert.match(final.html, /LENDER-SIG[\s\S]*Accepted for QuickServe Cashloan/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "decline", note: "changed my mind" } })).status, 409, "decided once");
+  const list = (await (await call(env, "GET", "/v2/admin/letters?loanRef=QSL-0128", { headers: staff })).json()).letters;
+  assert.equal(list[0].decision, "accepted"); assert.ok(JSON.parse(list[0].proposal).length === 2);
+  // a declined plan: the client sees why and can't sign it again
+  const r2 = await (await send({ ...base, html })).json();
+  const h2 = { "X-Letter-Token": r2.link.split("#")[1] };
+  await call(env, "POST", "/v2/letters/sign", { headers: h2, body: { name: "Panduleni Shaduka", agree: true, signature: sigPng, plan: { instalments: [{ date: day(300), amount: 15000 }], chargeDate: day(330) } } });
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${r2.id}/decision`, { headers: staff, body: { decision: "decline", note: "" } })).status, 400, "a reason is needed");
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${r2.id}/decision`, { headers: staff, body: { decision: "decline", note: "Too far out. Pay the capital by the end of January." } })).status, 200);
+  const dec = await (await call(env, "GET", "/v2/letters", { headers: h2 })).json();
+  assert.equal(dec.decision, "declined"); assert.match(dec.decisionNote, /end of January/); assert.equal(dec.canSign, false);
+});
+
 test("payment arrangements: the client signs the letter on its private link", async () => {
   const env = makeEnv();
   const mark = "<!--BORROWER-SIGNATURE-->";
@@ -593,6 +643,70 @@ test("while closed, no new applications; ones handed in carry on", async () => {
   assert.equal((await call(env, "POST", `/v2/applications/${d.reference}/submit`, { body: consent, headers: up })).status, 503, "a draft can't be handed in");
   env.APPLICATIONS_OPEN = "yes";
   assert.equal((await call(env, "POST", "/v2/applications", { body: { ...details, amount: "1000" } })).status, 201);
+});
+
+test("operations policy: documents, salary limit, two people, connected applicants", async () => {
+  const env = { ...makeEnv(), POLICY_START: "2000-01-01" };
+  const analyst = { Authorization: "Bearer analyst-session" };
+  async function handedIn(amount, kinds = ["id", "payslip", "bank"], extra = {}) {
+    const d = await (await call(env, "POST", "/v2/applications", { body: { ...details, amount, ...extra } })).json();
+    const up = { "X-Upload-Token": d.uploadToken };
+    for (const kind of kinds) await call(env, "PUT", `/v2/applications/${d.reference}/files/${kind}`, { raw: kind === "id" ? JPEG : PDF, headers: up });
+    await call(env, "POST", `/v2/applications/${d.reference}/submit`, { body: consent, headers: up });
+    return d.reference;
+  }
+  const sheet = (id, A6) => call(env, "PUT", `/v2/admin/applications/${id}/affordability`, { headers: analyst, body: { v: 2, A6, A8: A6, hardFail: [], mustDecline: false } });
+  const approve = async (id, h) => { const r = await call(env, "POST", `/v2/admin/applications/${id}/status`, { headers: h, body: { status: "approved" } }); return { status: r.status, body: await r.json() }; };
+
+  // the applicant's declaration is kept
+  const bad = await call(env, "POST", "/v2/applications", { body: { ...details, knowsStaff: "yes", knowsStaffWho: "" } });
+  assert.equal(bad.status, 400);
+  // documents first (handing in already needs them; the decision checks again)
+  const noPayslip = await handedIn("1000");
+  await sheet(noPayslip, 10000);
+  env.DB.raw.prepare("DELETE FROM application_files WHERE application_id = ? AND kind = 'payslip'").run(noPayslip);
+  let r = await approve(noPayslip, analyst);
+  assert.equal(r.status, 409); assert.equal(r.body.code, "policy_documents"); assert.match(r.body.error, /payslip/);
+  // the saved assessment
+  const ok = await handedIn("1000", ["id", "payslip", "bank"], { knowsStaff: "yes", knowsStaffWho: "Cousin of the owner" });
+  r = await approve(ok, analyst);
+  assert.equal(r.body.code, "policy_assessment");
+  // salary limit: N$ 1 300 to repay needs net pay of at least N$ 4 333.34
+  await sheet(ok, 4000);
+  r = await approve(ok, analyst);
+  assert.equal(r.body.code, "policy_salary");
+  await sheet(ok, 5000);
+  // connected to the owner: the owner can't decide it; the analyst can
+  const det = await (await call(env, "GET", `/v2/admin/applications/${ok}`, { headers: analyst })).json();
+  assert.equal(det.application.connected_declared, "Cousin of the owner");
+  assert.equal((await call(env, "PUT", `/v2/admin/applications/${ok}/connected`, { headers: analyst, body: { connectedTo: "boss", relationship: "cousin" } })).status, 400);
+  assert.equal((await call(env, "PUT", `/v2/admin/applications/${ok}/connected`, { headers: analyst, body: { connectedTo: "owner", relationship: "Cousin" } })).status, 200);
+  r = await approve(ok, staff);
+  assert.equal(r.body.code, "policy_connected");
+  r = await approve(ok, analyst);
+  assert.equal(r.status, 200);
+  // two people: the owner needs the analyst's recommendation
+  const big = await handedIn("12000");
+  await sheet(big, 60000);
+  r = await approve(big, staff);
+  assert.equal(r.body.code, "policy_two_people");
+  await call(env, "POST", `/v2/admin/applications/${big}/recommend`, { headers: analyst, body: { recommendation: "approve", note: "Steady salary." } });
+  r = await approve(big, staff);
+  assert.equal(r.status, 200);
+  // connected to the analyst: their recommendation is refused, and the owner decides alone
+  const mine = await handedIn("12000");
+  await sheet(mine, 60000);
+  await call(env, "PUT", `/v2/admin/applications/${mine}/connected`, { headers: staff, body: { connectedTo: "staff:analyst@quickserve.group", relationship: "Brother" } });
+  assert.equal((await call(env, "POST", `/v2/admin/applications/${mine}/recommend`, { headers: analyst, body: { recommendation: "approve", note: "My brother." } })).status, 409);
+  r = await approve(mine, staff);
+  assert.equal(r.status, 200);
+  // before the start date none of this applies
+  const early = { ...makeEnv(), POLICY_START: "2999-01-01" };
+  const d = await (await call(early, "POST", "/v2/applications", { body: { ...details, amount: "1000" } })).json();
+  const up = { "X-Upload-Token": d.uploadToken };
+  for (const kind of ["id", "payslip", "bank"]) await call(early, "PUT", `/v2/applications/${d.reference}/files/${kind}`, { raw: kind === "id" ? JPEG : PDF, headers: up });
+  await call(early, "POST", `/v2/applications/${d.reference}/submit`, { body: consent, headers: up });
+  assert.equal((await call(early, "POST", `/v2/admin/applications/${d.reference}/status`, { headers: staff, body: { status: "approved" } })).status, 200);
 });
 
 test("CORS only answers the website and the admin console", async () => {
