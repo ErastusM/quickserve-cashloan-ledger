@@ -33,7 +33,7 @@ for (const name of readdirSync(web)) {
   }
   files["/" + name] = { type: TYPES[ext], body: body.replace(/__BUILD__/g, BUILD) };
 }
-for (const need of ["/soon.html", "/index.html", "/apply.html", "/track.html", "/privacy.html", "/404.html"]) {
+for (const need of ["/closed.html", "/soon.html", "/index.html", "/apply.html", "/track.html", "/privacy.html", "/404.html"]) {
   if (!files[need]) throw new Error("missing " + need);
 }
 
@@ -52,6 +52,11 @@ const CSP = [
   "base-uri 'self'",
   "frame-ancestors 'none'"
 ].join("; ");
+const NOTICE = '<div class="soon"><p class="wrap"><span class="tag">NOTICE</span>We’re closed for the festive season and not taking new applications. <a href="/closed" style="color:inherit;font-weight:700">Read our notice</a></p></div>';
+function withNotice(file) {
+  if (!file.type.startsWith("text/html") || !file.body) return file;
+  return { type: file.type, body: file.body.replace(/(<body[^>]*>)/, "$1" + NOTICE) };
+}
 function bytes(b64) { const bin = atob(b64), out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
 function send(file, status, hidden) {
   const h = {
@@ -96,10 +101,21 @@ export default {
       return send(FILES["/soon.html"], 200, hidden);
     }
     if (path === "/soon.html") return send(FILES["/404.html"], 404, hidden);
+    // SITE_MODE "closed": the business is closed. Every page carries a notice
+    // band, and /apply shows the notice instead of the application form.
+    // Tracking, letters and the privacy notice work as normal.
+    const closed = env.SITE_MODE === "closed" && !url.hostname.startsWith("preview.");
+    if (closed) {
+      if (path === "/apply" || path === "/apply.html" || path === "/closed" || path === "/closed.html") {
+        if (path.endsWith(".html")) return Response.redirect(url.origin + "/closed" + url.search, 301);
+        return send(withNotice(FILES["/closed.html"]), 200, hidden);
+      }
+      if (path === "/apply.js") return send(FILES["/404.html"], 404, hidden);
+    } else if (path === "/closed" || path === "/closed.html") return Response.redirect(url.origin + "/", 302);
     const pretty = Object.keys(PAGES).find((k) => PAGES[k] === path);
     if (pretty) return Response.redirect(url.origin + pretty + url.search, 301);
     const file = FILES[PAGES[path] || path];
-    if (file && !path.startsWith("/_")) return send(file, 200, hidden);
+    if (file && !path.startsWith("/_")) return send(closed ? withNotice(file) : file, 200, hidden);
     return send(FILES["/404.html"], 404, hidden);
   }
 };
