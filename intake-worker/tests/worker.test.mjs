@@ -11,7 +11,7 @@ import { normalisePhone, sniffMime, validateApplication, loanCost, yymm, formatR
 // ---- fakes ---------------------------------------------------------------------
 function fakeD1() {
   const db = new DatabaseSync(":memory:");
-  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql", "0009_letters.sql", "0010_letter_signing.sql", "0011_connected.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
+  db.exec(["0001_init.sql", "0002_refs_ids_amounts.sql", "0003_recommendations.sql", "0004_push.sql", "0005_audit.sql", "0006_contact.sql", "0007_statement.sql", "0008_client_steps.sql", "0009_letters.sql", "0010_letter_signing.sql", "0011_connected.sql", "0012_arrangement_proposals.sql"].map((f) => readFileSync(new URL("../migrations/" + f, import.meta.url), "utf8")).join("\n"));
   const stmt = (sql, args = []) => ({
     bind: (...a) => stmt(sql, a),
     first: async () => db.prepare(sql).get(...args) ?? null,
@@ -536,6 +536,56 @@ test("letters of demand: staff send one, the client opens it from a private link
   assert.equal((await call(env, "GET", "/v2/letters")).status, 404);
   env.DB.raw.prepare("UPDATE letters SET expires_at = '2000-01-01T00:00:00Z'").run();
   assert.equal((await call(env, "GET", "/v2/letters", { headers: { "X-Letter-Token": token } })).status, 410);
+});
+
+test("proposed arrangements: the client enters the dates and signs; QuickServe accepts or declines", async () => {
+  const env = makeEnv();
+  const html = `<!doctype html><html><body><h1>Payment arrangement</h1><!--PAYMENT-PLAN--><p>[The client enters the dates]</p><!--/PAYMENT-PLAN--><div><!--BORROWER-SIGNATURE--></div><div><!--LENDER-DECISION-->[QuickServe accepts]<!--/LENDER-DECISION--></div></body></html>`;
+  const send = (b) => call(env, "POST", "/v2/admin/letters", { headers: staff, body: b });
+  const base = { loanRef: "QSL-0128", clientName: "Panduleni Shaduka", amount: 19500, kind: "arrangement", requireSignature: true, clientPlan: true, principal: 15000, charges: 4500 };
+  assert.equal((await send({ ...base, html: html.replace("<!--/PAYMENT-PLAN-->", "") })).status, 400, "needs the plan's place");
+  const r = await send({ ...base, html });
+  assert.equal(r.status, 201);
+  const { id, link } = await r.json();
+  const h = { "X-Letter-Token": link.split("#")[1] };
+  const first = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(first.clientPlan, true); assert.equal(first.principal, 15000); assert.equal(first.charges, 4500); assert.equal(first.canSign, true);
+  const sigPng = "data:image/png;base64," + "iVBORw0KGgo".padEnd(600, "A");
+  const day = (n) => new Date(Date.now() + 2 * 3600_000 + n * 86_400_000).toISOString().slice(0, 10);
+  const sign = (plan) => call(env, "POST", "/v2/letters/sign", { headers: h, body: { name: "Panduleni Shaduka", agree: true, signature: sigPng, plan } });
+  let e = await sign({ instalments: [{ date: day(6), amount: 14000 }], chargeDate: day(20) });
+  assert.equal(e.status, 400); assert.match((await e.json()).error, /must add up to N\$ 15,000\.00/);
+  e = await sign({ instalments: [{ date: day(0), amount: 15000 }], chargeDate: day(20) });
+  assert.match((await e.json()).error, /after today/);
+  e = await sign({ instalments: [{ date: day(6), amount: 15000 }], chargeDate: day(3) });
+  assert.match((await e.json()).error, /finance charge/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept" } })).status, 409, "nothing to accept yet");
+  // principal on the 22nd, the finance charge later
+  const ok = await sign({ instalments: [{ date: day(6), amount: 15000 }], chargeDate: day(37) });
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).proposal, [{ date: day(6), amount: 15000, kind: "principal" }, { date: day(37), amount: 4500, kind: "charge" }]);
+  const after = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(after.canSign, false); assert.equal(after.decision, null);
+  assert.match(after.html, /Capital \(amount lent\)[\s\S]*N\$ 15,000\.00[\s\S]*Remaining finance charge[\s\S]*N\$ 4,500\.00/);
+  assert.doesNotMatch(after.html, /The client enters the dates/);
+  assert.match(after.html, /\[QuickServe accepts\]/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept", lenderHtml: "<img onerror=x>" } })).status, 400);
+  const acc = await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "accept", lenderHtml: "<b>LENDER-SIG</b>" } });
+  assert.equal(acc.status, 200);
+  const final = await (await call(env, "GET", "/v2/letters", { headers: h })).json();
+  assert.equal(final.decision, "accepted");
+  assert.match(final.html, /LENDER-SIG[\s\S]*Accepted for QuickServe Cashloan/);
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${id}/decision`, { headers: staff, body: { decision: "decline", note: "changed my mind" } })).status, 409, "decided once");
+  const list = (await (await call(env, "GET", "/v2/admin/letters?loanRef=QSL-0128", { headers: staff })).json()).letters;
+  assert.equal(list[0].decision, "accepted"); assert.ok(JSON.parse(list[0].proposal).length === 2);
+  // a declined plan: the client sees why and can't sign it again
+  const r2 = await (await send({ ...base, html })).json();
+  const h2 = { "X-Letter-Token": r2.link.split("#")[1] };
+  await call(env, "POST", "/v2/letters/sign", { headers: h2, body: { name: "Panduleni Shaduka", agree: true, signature: sigPng, plan: { instalments: [{ date: day(300), amount: 15000 }], chargeDate: day(330) } } });
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${r2.id}/decision`, { headers: staff, body: { decision: "decline", note: "" } })).status, 400, "a reason is needed");
+  assert.equal((await call(env, "POST", `/v2/admin/letters/${r2.id}/decision`, { headers: staff, body: { decision: "decline", note: "Too far out. Pay the capital by the end of January." } })).status, 200);
+  const dec = await (await call(env, "GET", "/v2/letters", { headers: h2 })).json();
+  assert.equal(dec.decision, "declined"); assert.match(dec.decisionNote, /end of January/); assert.equal(dec.canSign, false);
 });
 
 test("payment arrangements: the client signs the letter on its private link", async () => {

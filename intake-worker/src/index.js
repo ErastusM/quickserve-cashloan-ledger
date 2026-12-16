@@ -9,7 +9,8 @@
 //   POST   /v2/track                             { reference, phone } or { trackToken } → status
 //   PUT    /v2/track/:id/files/:kind             upload a requested document      X-Track-Token
 //   GET    /v2/letters                           a letter (demand or arrangement) X-Letter-Token
-//   POST   /v2/letters/sign                      { name, agree, signature }      X-Letter-Token
+//   POST   /v2/letters/sign                      { name, agree, signature, plan? } X-Letter-Token
+//                                                 plan: the client's own dates, for a proposed arrangement
 //   GET    /v2/track/:id/statement               the Pre-Agreement Statement      X-Track-Token
 //   POST   /v2/track/:id/accept                  { name } accept the statement    X-Track-Token
 //   PUT    /v2/track/:id/bank                    bank details and address         X-Track-Token
@@ -31,6 +32,7 @@
 //   POST   /v2/admin/applications/:id/whatsapp-sent  staff confirm the applicant was told
 //   POST   /v2/admin/letters                        { html, loanRef, clientName, amount, payBy } → { link }  letter of demand
 //   GET    /v2/admin/letters[?loanRef=]             letters sent, and when each was opened
+//   POST   /v2/admin/letters/:id/decision           { decision: accept|decline, note, lenderHtml } a proposed arrangement
 //   POST   /v2/admin/applications/:id/statement     { html, total, due, validUntil } → { link }  issue the Pre-Agreement Statement
 //   PUT    /v2/admin/applications/:id/bank          staff enter or correct the bank details
 //   POST   /v2/admin/applications/:id/agreement     { html, total, due } → { link }  send the agreement for signing
@@ -122,6 +124,7 @@ async function route(request, env, ctx) {
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/statement$/)) && m === "POST") return issueStatement(request, env, staff, p[1]);
     if (path === "/v2/admin/letters" && m === "POST") return issueLetter(request, env, staff);
     if (path === "/v2/admin/letters" && m === "GET") return listLetters(request, env, staff);
+    if ((p = path.match(/^\/v2\/admin\/letters\/([0-9a-f-]{36})\/decision$/)) && m === "POST") return decideArrangement(request, env, staff, p[1], ctx);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/bank$/)) && m === "PUT") return saveBankStaff(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "POST") return issueAgreement(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "GET") return readAgreementStaff(request, env, staff, p[1]);
@@ -668,7 +671,53 @@ async function signAgreement(request, env, id, ctx) {
 // is signed by the client on that link.
 const LETTER_DAYS = 60;
 const LETTER_KINDS = ["demand", "arrangement"];
-const LETTER_COLS = "id, loan_ref, client_name, amount_cents, pay_by, kind, sign_required, created_by, created_at, viewed_at, signed_at, signed_name";
+const LETTER_COLS = "id, loan_ref, client_name, amount_cents, pay_by, kind, sign_required, created_by, created_at, viewed_at, signed_at, signed_name, client_plan, plan_terms, proposal, decision, decided_at, decided_by, decision_note";
+// A proposed arrangement: the page has a place for the client's payment plan
+// and for QuickServe's acceptance, each with placeholder text between markers.
+const PLAN_OPEN = "<!--PAYMENT-PLAN-->", PLAN_CLOSE = "<!--/PAYMENT-PLAN-->";
+const LENDER_OPEN = "<!--LENDER-DECISION-->", LENDER_CLOSE = "<!--/LENDER-DECISION-->";
+function between(html, open, close, insert) {
+  const a = html.indexOf(open), b = html.indexOf(close);
+  if (a < 0 || b < a) return null;
+  return html.slice(0, a) + insert + html.slice(b + close.length);
+}
+const namDay = (ms) => new Date(ms + 2 * 3600_000).toISOString().slice(0, 10);
+const nad = (cents) => "N$ " + (cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const longDate = (d) => new Date(d + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+// Checks the client's plan: principal instalments that add up to the principal
+// owed (or to the whole balance when only charges are left), in date order
+// from tomorrow, then one date for the finance charge, all within a year.
+function checkPlan(terms, plan) {
+  const today = namDay(Date.now()), latest = namDay(Date.now() + 366 * 86_400_000);
+  const list = Array.isArray(plan && plan.instalments) ? plan.instalments : [];
+  if (!list.length) throw new HttpError(400, "Enter at least one payment.");
+  if (list.length > 12) throw new HttpError(400, "Use 12 payments or fewer.");
+  const kind = terms.principal_cents > 0 ? "principal" : "balance";
+  const target = terms.principal_cents > 0 ? terms.principal_cents : terms.charges_cents;
+  let prev = today, sum = 0;
+  const out = list.map((it, i) => {
+    const date = String(it && it.date || ""), cents = Math.round(Number(it && it.amount) * 100);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date <= prev) throw new HttpError(400, i ? "Each payment date must be after the one before." : "The first payment must be after today.");
+    if (date > latest) throw new HttpError(400, "All payments must be within a year.");
+    if (!(cents > 0)) throw new HttpError(400, "Every payment needs an amount.");
+    prev = date; sum += cents;
+    return { date, amount: cents / 100, kind };
+  });
+  if (sum !== target) throw new HttpError(400, `Your payments add up to ${nad(sum)}. They must add up to ${nad(target)}.`);
+  if (terms.principal_cents > 0 && terms.charges_cents > 0) {
+    const cd = String(plan.chargeDate || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cd) || cd < prev) throw new HttpError(400, "Choose the date you'll pay the finance charge: on or after your last payment.");
+    if (cd > latest) throw new HttpError(400, "All payments must be within a year.");
+    out.push({ date: cd, amount: terms.charges_cents / 100, kind: "charge" });
+  }
+  return out;
+}
+function planTable(list) {
+  const rows = list.map((it, i) => `<tr><td style="width:6%">${i + 1}</td><td>${esc(longDate(it.date))}</td><td>${it.kind === "charge" ? "Remaining finance charge" : it.kind === "principal" ? "Capital (amount lent)" : "Balance"}</td><td style="text-align:right;white-space:nowrap">${esc(nad(Math.round(it.amount * 100)))}</td></tr>`).join("");
+  const total = list.reduce((s, it) => s + Math.round(it.amount * 100), 0);
+  return `<table><tr style="font-weight:700"><td>#</td><td>Pay on or before</td><td>For</td><td style="text-align:right">Amount</td></tr>${rows}`
+    + `<tr style="font-weight:700"><td></td><td colspan="2">Total</td><td style="text-align:right;white-space:nowrap">${esc(nad(total))}</td></tr></table>`;
+}
 async function issueLetter(request, env, staff) {
   const body = await request.json().catch(() => ({}));
   const html = String(body.html || "");
@@ -678,17 +727,24 @@ async function issueLetter(request, env, staff) {
   const kind = LETTER_KINDS.includes(body.kind) ? body.kind : "demand";
   const sign = kind === "arrangement" && body.requireSignature ? 1 : 0;
   if (sign && html.split(SIGN_MARK).length !== 2) throw new HttpError(400, "That letter couldn't be saved.");
+  const clientPlan = sign && body.clientPlan ? 1 : 0;
+  let terms = null;
+  if (clientPlan) {
+    terms = { principal_cents: Math.round(Number(body.principal) * 100), charges_cents: Math.round(Number(body.charges) * 100) };
+    if (!(terms.principal_cents >= 0 && terms.charges_cents >= 0 && terms.principal_cents + terms.charges_cents > 0)) throw new HttpError(400, "How much is owed?");
+    if (!between(html, PLAN_OPEN, PLAN_CLOSE, "") || !between(html, LENDER_OPEN, LENDER_CLOSE, "")) throw new HttpError(400, "That letter couldn't be saved.");
+  }
   if (sign && String(body.clientName || "").trim().length < 3) throw new HttpError(400, "Whose signature is needed?");
   const id = makeId(), token = makeToken(), t = now();
   const key = `letters/${id}.html`;
   await env.DOCS.put(key, html, { httpMetadata: { contentType: "text/html; charset=utf-8" } });
   const cents = Math.round(Number(body.amount) * 100);
   await env.DB.prepare(
-    `INSERT INTO letters (id, token_hash, r2_key, loan_ref, client_name, amount_cents, pay_by, kind, sign_required, created_by, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO letters (id, token_hash, r2_key, loan_ref, client_name, amount_cents, pay_by, kind, sign_required, created_by, created_at, expires_at, client_plan, plan_terms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).bind(id, await sha256Hex(token), key, loanRef, String(body.clientName || "").slice(0, 120) || null,
     Number.isFinite(cents) ? cents : null, /^\d{4}-\d{2}-\d{2}$/.test(String(body.payBy || "")) ? body.payBy : null,
-    kind, sign, staff.email, t, new Date(Date.now() + LETTER_DAYS * 86_400_000).toISOString()).run();
+    kind, sign, staff.email, t, new Date(Date.now() + LETTER_DAYS * 86_400_000).toISOString(), clientPlan, terms ? JSON.stringify(terms) : null).run();
   return json(request, env, { id, link: (env.PUBLIC_SITE || "https://quickserve.group") + "/letter#" + token, days: LETTER_DAYS, createdAt: t }, 201);
 }
 async function letterByToken(request, env) {
@@ -707,9 +763,12 @@ async function readLetter(request, env) {
   const object = await env.DOCS.get(row.signed_key || row.r2_key);
   if (!object) throw new HttpError(404, "This letter link isn't valid.");
   if (!row.viewed_at) await env.DB.prepare(`UPDATE letters SET viewed_at = ? WHERE id = ? AND viewed_at IS NULL`).bind(now(), row.id).run();
+  const terms = row.plan_terms ? JSON.parse(row.plan_terms) : null;
   return json(request, env, {
     html: await object.text(), loanRef: row.loan_ref, sentAt: row.created_at, kind: row.kind,
-    canSign: Boolean(row.sign_required && !row.signed_at), signed: Boolean(row.signed_at), signedAt: row.signed_at
+    canSign: Boolean(row.sign_required && !row.signed_at && !row.decision), signed: Boolean(row.signed_at), signedAt: row.signed_at,
+    clientPlan: Boolean(row.client_plan), principal: terms ? terms.principal_cents / 100 : null, charges: terms ? terms.charges_cents / 100 : null,
+    proposal: row.proposal ? JSON.parse(row.proposal) : null, decision: row.decision, decidedAt: row.decided_at, decisionNote: row.decision_note
   });
 }
 async function signLetter(request, env, ctx) {
@@ -721,6 +780,8 @@ async function signLetter(request, env, ctx) {
   if (!sameName(body.name, row.client_name)) throw new HttpError(400, "Type your full name exactly as it appears on the letter.");
   const sig = String(body.signature || "");
   if (!/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(sig) || sig.length < 400 || sig.length > 300_000) throw new HttpError(400, "Draw your signature in the box.");
+  let proposal = null;
+  if (row.client_plan) proposal = checkPlan(JSON.parse(row.plan_terms), body.plan);
   const issued = await env.DOCS.get(row.r2_key);
   if (!issued) throw new HttpError(409, "This letter can't be signed.");
   const t = now(), ip = clientIp(request), name = String(body.name).trim().replace(/\s+/g, " ");
@@ -728,11 +789,43 @@ async function signLetter(request, env, ctx) {
   const block = `<img src="${sig}" alt="Signature" style="max-height:44px;max-width:100%;display:block">`
     + `<div style="font-size:7.5pt;color:#555;line-height:1.25;margin-top:2px">Signed electronically by ${esc(name)} on ${esc(when)} · IP ${esc(ip)}</div>`;
   const key = row.r2_key.replace(/\.html$/, "-signed.html");
-  await env.DOCS.put(key, (await issued.text()).replace(SIGN_MARK, block), { httpMetadata: { contentType: "text/html; charset=utf-8" } });
-  await env.DB.prepare(`UPDATE letters SET signed_at = ?, signed_name = ?, signed_key = ?, viewed_at = COALESCE(viewed_at, ?) WHERE id = ? AND signed_at IS NULL`)
-    .bind(t, name, key, t, row.id).run();
-  await laterStep(ctx, notifyStaff(env, { title: "Payment arrangement signed", body: name + " signed the payment arrangement for " + row.loan_ref + ".", url: "/#collections", tag: row.id + "-signed" }));
-  return json(request, env, { ok: true, signedAt: t });
+  let page = (await issued.text()).replace(SIGN_MARK, block);
+  if (proposal) page = between(page, PLAN_OPEN, PLAN_CLOSE, planTable(proposal));
+  await env.DOCS.put(key, page, { httpMetadata: { contentType: "text/html; charset=utf-8" } });
+  await env.DB.prepare(`UPDATE letters SET signed_at = ?, signed_name = ?, signed_key = ?, proposal = ?, viewed_at = COALESCE(viewed_at, ?) WHERE id = ? AND signed_at IS NULL`)
+    .bind(t, name, key, proposal ? JSON.stringify(proposal) : null, t, row.id).run();
+  await laterStep(ctx, notifyStaff(env, proposal
+    ? { title: "Payment arrangement proposed", body: name + " proposed a payment plan for " + row.loan_ref + ". Accept or decline it.", url: "/#collections", tag: row.id + "-signed" }
+    : { title: "Payment arrangement signed", body: name + " signed the payment arrangement for " + row.loan_ref + ".", url: "/#collections", tag: row.id + "-signed" }));
+  return json(request, env, { ok: true, signedAt: t, proposal });
+}
+// QuickServe accepts or declines the plan a client proposed and signed. An
+// accepted plan gets QuickServe's signature on the client's copy.
+async function decideArrangement(request, env, staff, id, ctx) {
+  const row = await env.DB.prepare(`SELECT * FROM letters WHERE id = ?`).bind(id).first();
+  if (!row || !row.client_plan) throw new HttpError(404, "There's no proposed arrangement with that number.");
+  if (!row.signed_at) throw new HttpError(409, "The client hasn't proposed and signed a plan yet.");
+  if (row.decision) throw new HttpError(409, `This arrangement was already ${row.decision}.`);
+  const body = await readJson(request);
+  const decision = body.decision === "accept" ? "accepted" : body.decision === "decline" ? "declined" : "";
+  if (!decision) throw new HttpError(400, "Accept or decline?");
+  const note = String(body.note || "").trim().slice(0, 600);
+  if (decision === "declined" && note.length < 5) throw new HttpError(400, "Say why, so the client can propose something else.");
+  const t = now();
+  if (decision === "accepted") {
+    const lender = String(body.lenderHtml || "");
+    if (lender.length > 300_000 || /<script|<iframe|<object|<embed|\son[a-z]+\s*=|javascript:/i.test(lender)) throw new HttpError(400, "That signature couldn't be used.");
+    const when = longDate(namDay(Date.parse(t)));
+    const signed = await env.DOCS.get(row.signed_key);
+    if (!signed) throw new HttpError(409, "The signed arrangement is missing.");
+    const page = between(await signed.text(), LENDER_OPEN, LENDER_CLOSE,
+      lender + `<div style="font-size:7.5pt;color:#555;line-height:1.25;margin-top:2px">Accepted for QuickServe Cashloan by ${esc(staff.email)} on ${esc(when)}</div>`);
+    if (page) await env.DOCS.put(row.signed_key, page, { httpMetadata: { contentType: "text/html; charset=utf-8" } });
+  }
+  const r = await env.DB.prepare(`UPDATE letters SET decision = ?, decided_at = ?, decided_by = ?, decision_note = ? WHERE id = ? AND decision IS NULL`)
+    .bind(decision, t, staff.email, note || null, id).run();
+  if (!r.meta || r.meta.changes !== 1) throw new HttpError(409, "Someone decided this arrangement just now.");
+  return json(request, env, { ok: true, decision, decidedAt: t, proposal: row.proposal ? JSON.parse(row.proposal) : null });
 }
 async function listLetters(request, env, staff) {
   const loanRef = new URL(request.url).searchParams.get("loanRef") || "";
