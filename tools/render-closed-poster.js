@@ -1,13 +1,15 @@
 // Renders the "closed for the festive season" poster to PNG at 2x and checks
 // that no two blocks overlap or leave the page:
 //   marketing/closed-festive-season-poster.html      1080×1350 (feeds, WhatsApp)
+//   marketing/closed-festive-season-status.html      1080×1920 (WhatsApp Status)
 // The HTML files embed their fonts and QR code, so they render the same anywhere.
 const path = require("path");
 const { chromium } = require("playwright");
 
 const M = path.join(__dirname, "..", "marketing");
 const POSTERS = [
-  { name: "closed-festive-season-poster", w: 1080, h: 1350, blocks: [".soon", ".brand", ".kicker", "h1", "h2", ".lede", ".slipwrap", ".steps", ".foot"] }
+  { name: "closed-festive-season-poster", w: 1080, h: 1350, blocks: [".soon", ".brand", ".kicker", "h1", "h2", ".lede", ".slipwrap", ".steps", ".foot"] },
+  { name: "closed-festive-season-status", w: 1080, h: 1920, blocks: [".soon", ".brand", ".kicker", "h1", "h2", ".lede", ".slipwrap", ".steps", ".foot"] }
 ];
 
 (async () => {
