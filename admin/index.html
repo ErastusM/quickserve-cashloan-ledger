@@ -611,6 +611,7 @@ body.doc-open{overflow:hidden}
       var outstanding = num(Math.max(0, totalDue-paid));
       var revenueCollected = Math.min(paid, rev);
       var principalRecovered = Math.min(principal, Math.max(0, paid-rev));
+      if (activeArrangement(l)) { var al=allocateLoan(l, rev); revenueCollected=al.revenueCollected; principalRecovered=al.principalRecovered; }
       var principalOutstanding = num(Math.max(0, principal-principalRecovered));
       var status;
       // A settled loan stays settled even if it was once written off (app.js order).
@@ -621,6 +622,27 @@ body.doc-open{overflow:hidden}
       return { loan:l, rev:rev, extInt:extInt, extensions:extensions, totalDue:totalDue, paid:paid, outstanding:outstanding,
         revenueCollected:revenueCollected, principalOutstanding:principalOutstanding, status:status };
     });
+  }
+  // A payment arrangement in force on a loan: the latest one not cancelled.
+  function activeArrangement(l){
+    var a=(Array.isArray(l.arrangements)?l.arrangements:[]).filter(function(x){ return x&&!x.cancelledAt&&x.startDate; });
+    return a.length?a[a.length-1]:null;
+  }
+  // How each payment on a loan splits between finance charges and principal.
+  // The loan agreement says charges first. Payments made on or after a payment
+  // arrangement starts pay principal first, as the signed arrangement says.
+  function allocateLoan(l, rev){
+    var arr=activeArrangement(l), from=arr?arr.startDate:"\uffff";
+    var revLeft=num(rev), prinLeft=num(l.principal), per={};
+    (state.payments||[]).filter(function(p){ return p.loanId===l.id; })
+      .sort(function(a,b){ return String(a.date).localeCompare(String(b.date))||String(a.createdAt||"").localeCompare(String(b.createdAt||"")); })
+      .forEach(function(p){
+        var a=num(p.amount), rv, pr;
+        if(String(p.date)>=from){ pr=num(Math.min(a,Math.max(0,prinLeft))); rv=num(Math.min(num(a-pr),Math.max(0,revLeft))); }
+        else { rv=num(Math.min(a,Math.max(0,revLeft))); pr=num(Math.min(num(a-rv),Math.max(0,prinLeft))); }
+        revLeft=num(revLeft-rv); prinLeft=num(prinLeft-pr); per[p.id]={rev:rv, prin:pr};
+      });
+    return { per:per, revenueCollected:num(num(rev)-revLeft), principalRecovered:num(num(l.principal)-prinLeft) };
   }
   function totals(){
     var capIn=0,capOut=0; (state.capital||[]).forEach(function(c){ if(c.direction==="in")capIn+=num(c.amount); else capOut+=num(c.amount); });
@@ -988,6 +1010,11 @@ body.doc-open{overflow:hidden}
       txt:"<b>"+lateIn.length+" repayment"+(lateIn.length===1?"":"s")+"</b> came in after the due date this week: "+lateIn.slice(0,4).map(function(x){ return esc(clientName(x.l.clientId))+" ("+plural(x.d,"day")+")"; }).join(", ")+(lateIn.length>4?" and "+(lateIn.length-4)+" more":"")+". They're flagged as late payers."});
     if(top.share>=0.25 && t.receivable>5000) items.push({tag:"warn",label:"Concentration",go:function(){openClient(top.id);},
       txt:'Single-borrower risk: <b>'+esc(top.name)+'</b> holds <b>'+pct(top.share)+'</b> of the book ('+money(top.amt)+').'});
+    rows.forEach(function(r){ if(r.status!=="active"&&r.status!=="overdue") return; var as=arrangementStatus(r); if(!as) return;
+      if(as.state==="broken") items.push({tag:"bad",label:"Arrangement",go:function(){ openLoan(r.loan.id); },
+        txt:'<b>'+esc(clientName(r.loan.clientId))+'</b> missed the '+esc(fmtDate(as.missed.date))+' payment of '+money(as.missed.amount)+' under the payment arrangement. The full <b>'+money(r.outstanding)+'</b> is now due.'});
+      else if(as.state==="today") items.push({tag:"info",label:"Arrangement",go:function(){ openLoan(r.loan.id); },
+        txt:'<b>'+esc(clientName(r.loan.clientId))+'</b> must pay '+money(as.next.due)+' today under the payment arrangement.'}); });
     var pr=promiseCounts();
     if(pr.broken) items.push({tag:"bad",label:"Promise",go:function(){ui.colFilter="promises";go("collections");},
       txt:'<b>'+pr.broken+' promise'+(pr.broken>1?'s':'')+' to pay</b> not kept — follow up.'});
@@ -2720,7 +2747,7 @@ body.doc-open{overflow:hidden}
       + (paidMsg?'<a class="btn ghost sm" id="dlPaidMsg" href="'+esc(paidMsg)+'" target="_blank" rel="noopener">Tell client it’s paid</a>':'')
       + (remind?'<a class="btn ghost sm" id="dlRemind" href="'+esc(remind)+'" target="_blank" rel="noopener">WhatsApp reminder</a>':'')
       + (isOpen?'<button class="btn ghost sm" id="dlContact">Log contact</button>':'')
-      + (r.status==="overdue"?'<button class="btn ghost sm" id="dlDemand">Letter of demand</button>':'')
+      + (r.status==="overdue"?'<button class="btn ghost sm" id="dlDemand">Letter of demand</button><button class="btn ghost sm" id="dlArrange">Payment arrangement</button>':'')
       + '<button class="btn ghost sm" id="dlAgree">Loan agreement</button>'
       + '<button class="btn '+(r.status==="paid"?'':'ghost ')+'sm" id="dlPaidUp">Paid-up letter</button>'
       + '<button class="btn ghost sm" id="dlEdit">Edit</button>'
@@ -2760,6 +2787,7 @@ body.doc-open{overflow:hidden}
             + (e.promiseDate?'<div style="margin-top:2px;color:var(--steel)">Promised '+money(e.promiseAmount)+' by '+fmtDate(e.promiseDate)+'</div>':'')+'</div>'; }).join("")
           : '<p style="font-size:12.5px;color:var(--muted)">No contact logged yet.</p>');
     }
+    h+=arrangementDrawerHtml(r);
     if(r.extensions.length){
       h+='<div class="dsect">Rollovers ('+r.extensions.length+')</div>'
         + '<table class="dtable"><thead><tr><th>Date</th><th>Due moved</th><th class="r">Interest</th></tr></thead><tbody>'
@@ -2788,6 +2816,8 @@ body.doc-open{overflow:hidden}
     var dpu=$("dlPaidUp"); if(dpu) dpu.addEventListener("click",function(){ openPaidUpLetter(id); });
     var dag=$("dlAgree"); if(dag) dag.addEventListener("click",function(){ openAgreement(id); });
     var ddm=$("dlDemand"); if(ddm) ddm.addEventListener("click",function(){ openDemandLetter(id); });
+    var dar=$("dlArrange"); if(dar) dar.addEventListener("click",function(){ openArrangementForm(id); });
+    var dac=$("dlArrCancel"); if(dac) dac.addEventListener("click",function(){ cancelArrangement(id); });
     showLettersSent(l);
     $("dlEdit").addEventListener("click",function(){ openLoanForm(l); });
     $("dlDelete").addEventListener("click",function(){ deleteLoan(id); });
@@ -2847,7 +2877,13 @@ body.doc-open{overflow:hidden}
   function waReminderLink(cl, r){
     var phone=waPhone(cl.phone); if(!phone) return "";
     var first=String(cl.name||"").split(" ")[0]||cl.name||"";
-    var late=daysUntil(r.loan.dueDate)<0;
+    var late=daysUntil(r.loan.dueDate)<0, as=arrangementStatus(r);
+    if(as&&as.state!=="completed"){
+      var msg=as.state==="broken"
+        ? "You missed the payment of "+money(as.missed.amount)+" due on "+fmtLong(as.missed.date)+" under your payment arrangement. As the arrangement says, the full balance of "+money(r.outstanding)+" is now due."
+        : "A reminder that your payment-arrangement instalment of "+money(as.next.due)+" is due on "+fmtLong(as.next.it.date)+".";
+      return "https://wa.me/"+phone+"?text="+encodeURIComponent(["Hi "+first+",","",msg,"","Pay with reference "+letterRef(r.loan)+" and WhatsApp us the proof. Thank you.","QuickServe Cashloan"].join("\n"));
+    }
     var text=["Hi "+first+",","",
       late ? "Your loan was due on "+fmtLong(r.loan.dueDate)+" and "+money(r.outstanding)+" is still outstanding."
            : "A reminder that "+money(r.outstanding)+" is due on "+fmtLong(r.loan.dueDate)+".",
@@ -2900,7 +2936,7 @@ body.doc-open{overflow:hidden}
   }
 
   // ---- collections: contact log and promises to pay ----
-  var CONTACT_METHODS=["Call","WhatsApp","SMS","Visit","Letter of demand","Other"];
+  var CONTACT_METHODS=["Call","WhatsApp","SMS","Visit","Letter of demand","Payment arrangement","Other"];
   function loanCollections(l){ return Array.isArray(l.collections)?l.collections:[]; }
   function paidSince(loanId, iso){ return num((state.payments||[]).filter(function(p){ return p.loanId===loanId && String(p.date||"")>=String(iso||""); }).reduce(function(s,p){ return s+num(p.amount); },0)); }
   // The latest promise on a loan and whether it was kept.
@@ -2954,6 +2990,7 @@ body.doc-open{overflow:hidden}
       if(f==="overdue") return r.status==="overdue";
       if(f==="soon") return r.status==="active" && daysUntil(r.loan.dueDate)<=7;
       if(f==="promises"){ var p=promiseStatus(r); return p && p.state!=="kept"; }
+      if(f==="arrangements") return !!activeArrangement(r.loan);
       return true;
     }).sort(function(a,b){ return daysLate(b)-daysLate(a) || String(a.loan.dueDate).localeCompare(String(b.loan.dueDate)); });
     var pc=promiseCounts();
@@ -2963,7 +3000,7 @@ body.doc-open{overflow:hidden}
       + ag.buckets.map(function(b){ return '<tr><td>'+esc(b.label)+'</td><td class="r num">'+b.count+'</td><td class="r num">'+money(b.outstanding)+'</td><td class="r num">'+money(b.principal)+'</td><td class="r num">'+b.rate+'%</td><td class="r num">'+money(b.provision)+'</td></tr>'; }).join("")
       + '<tr style="font-weight:600;background:var(--surface-2)"><td>Total</td><td class="r num">'+ag.count+'</td><td class="r num">'+money(ag.outstanding)+'</td><td class="r num">'+money(ag.principal)+'</td><td></td><td class="r num">'+money(ag.provision)+'</td></tr>'
       + '</tbody></table></div></div>';
-    var segs=[["overdue","Overdue",open.filter(function(r){return r.status==="overdue";}).length],["soon","Due in 7 days",open.filter(function(r){return r.status==="active"&&daysUntil(r.loan.dueDate)<=7;}).length],["promises","Promises",pc.today+pc.broken+pc.upcoming],["all","All open",open.length]];
+    var segs=[["overdue","Overdue",open.filter(function(r){return r.status==="overdue";}).length],["soon","Due in 7 days",open.filter(function(r){return r.status==="active"&&daysUntil(r.loan.dueDate)<=7;}).length],["promises","Promises",pc.today+pc.broken+pc.upcoming],["arrangements","Arrangements",open.filter(function(r){ return activeArrangement(r.loan); }).length],["all","All open",open.length]];
     h+='<div class="toolbar" style="margin-top:16px"><div class="seg">'+segs.map(function(sg){ return '<button data-cf="'+sg[0]+'" class="'+(f===sg[0]?"on":"")+'">'+sg[1]+' <span class="num" style="opacity:.75">'+sg[2]+'</span></button>'; }).join("")+'</div></div>';
     h+='<div class="panel"><div class="table-scroll"><table><thead><tr><th>Borrower</th><th class="r">Owed</th><th>Due</th><th>Last contact</th><th>Promise</th><th class="r">Actions</th></tr></thead><tbody>'
       + (list.map(function(r){
@@ -2973,8 +3010,8 @@ body.doc-open{overflow:hidden}
             +'<td class="r num">'+money(r.outstanding)+'</td>'
             +'<td class="num">'+fmtDate(r.loan.dueDate)+'<div style="font-size:11.5px;color:'+(dl>0?"var(--bad)":"var(--muted)")+'">'+(dl>0?dl+" day"+(dl===1?"":"s")+" late":(du===0?"due today":"in "+du+" day"+(du===1?"":"s")))+'</div></td>'
             +'<td>'+(lc?fmtDate(lc.date)+' · '+esc(lc.method)+(lc.note?'<div style="font-size:11.5px;color:var(--muted);max-width:260px">'+esc(lc.note)+'</div>':''):'<span style="color:var(--muted)">Never</span>')+'</td>'
-            +'<td>'+promiseCell(p)+'</td>'
-            +'<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-clog="'+esc(r.loan.id)+'">Log contact</button> '+(r.status==="overdue"?'<button class="btn ghost sm" data-cdemand="'+esc(r.loan.id)+'">Letter of demand</button> ':'')+(wa?'<a class="btn ghost sm" href="'+esc(wa)+'" target="_blank" rel="noopener" data-stop="1">WhatsApp</a> ':'')+'<button class="btn sm" data-cpay="'+esc(r.loan.id)+'">Payment</button></td></tr>';
+            +'<td>'+(arrangementStatus(r)?arrangementCell(arrangementStatus(r)):promiseCell(p))+'</td>'
+            +'<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-clog="'+esc(r.loan.id)+'">Log contact</button> '+(r.status==="overdue"?'<button class="btn ghost sm" data-cdemand="'+esc(r.loan.id)+'">Letter of demand</button> <button class="btn ghost sm" data-carr="'+esc(r.loan.id)+'">Arrangement</button> ':'')+(wa?'<a class="btn ghost sm" href="'+esc(wa)+'" target="_blank" rel="noopener" data-stop="1">WhatsApp</a> ':'')+'<button class="btn sm" data-cpay="'+esc(r.loan.id)+'">Payment</button></td></tr>';
         }).join("") || '<tr><td colspan="6" class="empty">Nothing here — no loans in this list.</td></tr>')
       + '</tbody></table></div></div>';
     c.innerHTML=h;
@@ -2984,6 +3021,7 @@ body.doc-open{overflow:hidden}
     Array.prototype.forEach.call(c.querySelectorAll("[data-clog]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openContactForm(b.getAttribute("data-clog")); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-cpay]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openPaymentForm(b.getAttribute("data-cpay")); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-cdemand]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openDemandLetter(b.getAttribute("data-cdemand")); }); });
+    Array.prototype.forEach.call(c.querySelectorAll("[data-carr]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openArrangementForm(b.getAttribute("data-carr")); }); });
     Array.prototype.forEach.call(c.querySelectorAll("[data-stop]"),function(a){ a.addEventListener("click",function(ev){ ev.stopPropagation(); }); });
   }
 
@@ -2993,6 +3031,7 @@ body.doc-open{overflow:hidden}
   function revenueByPayment(){
     var out={};
     rows.forEach(function(r){
+      if(activeArrangement(r.loan)){ var al=allocateLoan(r.loan, r.rev); Object.keys(al.per).forEach(function(id){ out[id]=al.per[id].rev; }); return; }
       var left=r.rev;
       (state.payments||[]).filter(function(p){ return p.loanId===r.loan.id; })
         .sort(function(a,b){ return String(a.date).localeCompare(String(b.date))||String(a.createdAt||"").localeCompare(String(b.createdAt||"")); })
@@ -4291,7 +4330,184 @@ body.doc-open{overflow:hidden}
     var box=$("dlLetters"); if(!box) return;
     appApi("GET","/v2/admin/letters?loanRef="+encodeURIComponent(letterRef(l))).then(function(res){
       var b=$("dlLetters"); if(!b||!res._ok||!(res.letters||[]).length) return;
-      b.innerHTML=res.letters.map(function(x){ return 'Letter of demand sent '+esc(fmtDate(String(x.created_at).slice(0,10)))+(x.pay_by?' · pay by '+esc(fmtDate(x.pay_by)):'')+' · '+(x.viewed_at?'<b style="color:var(--good)">opened '+esc(fmtDate(String(x.viewed_at).slice(0,10)))+'</b>':'not opened yet'); }).join("<br>");
+      b.innerHTML=res.letters.map(function(x){
+        if(x.kind==="arrangement") return 'Payment arrangement sent '+esc(fmtDate(String(x.created_at).slice(0,10)))+' · '+(x.signed_at?'<b style="color:var(--good)">signed '+esc(fmtDate(String(x.signed_at).slice(0,10)))+'</b>':x.viewed_at?'opened, <b style="color:var(--warn)">not signed yet</b>':'<b style="color:var(--warn)">not opened or signed yet</b>');
+        return 'Letter of demand sent '+esc(fmtDate(String(x.created_at).slice(0,10)))+(x.pay_by?' · pay by '+esc(fmtDate(x.pay_by)):'')+' · '+(x.viewed_at?'<b style="color:var(--good)">opened '+esc(fmtDate(String(x.viewed_at).slice(0,10)))+'</b>':'not opened yet'); }).join("<br>");
+    });
+  }
+
+  // ---- payment arrangement (acknowledgement of debt) for overdue loans ----
+  // Strict terms, as the owner chose: no grace period (one missed instalment
+  // makes the whole balance due at once, with handover and a possible
+  // credit-bureau report without further notice) and no extra charges. The
+  // instalments repay the principal first; what's left of the finance charge is
+  // due by a set date. From the arrangement date, payments pay principal first
+  // (allocateLoan). The client signs it on their phone through the letters
+  // service; the plan is kept on the loan as loan.arrangements[].
+  var ARR_FREQ={monthly:"Monthly", fortnightly:"Every two weeks", weekly:"Weekly"};
+  function arrStep(iso, freq, k){
+    if(freq==="weekly") return addDays(iso, 7*k);
+    if(freq==="fortnightly") return addDays(iso, 14*k);
+    var d=new Date(iso+"T00:00:00"), day=d.getDate(), t=new Date(d.getFullYear(), d.getMonth()+k, 1);
+    t.setDate(Math.min(day, new Date(t.getFullYear(), t.getMonth()+1, 0).getDate()));
+    return t.getFullYear()+"-"+pad2(t.getMonth()+1)+"-"+pad2(t.getDate());
+  }
+  // Where a loan stands against its arrangement: each instalment is paid,
+  // missed, due today or upcoming, counting every payment since it started.
+  function arrangementStatus(r){
+    var a=activeArrangement(r.loan); if(!a) return null;
+    var paid=paidSince(r.loan.id, a.startDate), today=todayISO(), cum=0, next=null, missed=null;
+    var items=(a.instalments||[]).map(function(it){
+      cum=num(cum+num(it.amount));
+      var covered=paid>=cum-0.005, st=covered?"paid":(it.date<today?"missed":(it.date===today?"today":"upcoming"));
+      if(st==="missed"&&!missed) missed=it;
+      if(!covered&&!next) next={it:it, due:num(cum-paid)};
+      return {it:it, state:st};
+    });
+    var state=(r.status==="paid"||!next)?"completed":missed?"broken":next.it.date===today?"today":"upcoming";
+    return {arr:a, state:state, paid:paid, next:next, missed:missed, items:items};
+  }
+  var ARR_TXT={completed:["good","Completed"],broken:["bad","Broken"],today:["warn","Due today"],upcoming:["info","On track"]};
+  function arrangementCell(as){
+    var t=ARR_TXT[as.state];
+    var sub=as.state==="broken"?"Missed "+fmtDate(as.missed.date)+" · all due":as.next?"Next "+money(as.next.due)+" by "+fmtDate(as.next.it.date):"Arrangement kept";
+    return '<span class="tag '+t[0]+'">'+t[1]+'</span><div style="font-size:11.5px;color:var(--muted);margin-top:3px">Arrangement · '+esc(sub)+'</div>';
+  }
+  var ARR_ITEM={paid:["good","Paid"],missed:["bad","Missed"],today:["warn","Today"],upcoming:["info","Due"]};
+  function arrangementDrawerHtml(r){
+    var as=arrangementStatus(r); if(!as) return "";
+    return '<div class="dsect">Payment arrangement</div>'
+      + frow("Status", arrangementCell(as))
+      + frow("Started", fmtDate(as.arr.startDate)+' · '+money(as.arr.balance)+' owed then', "num")
+      + frow("Paid since", money(as.paid), "num")
+      + '<table class="dtable"><thead><tr><th>Pay by</th><th>For</th><th class="r">Amount</th><th></th></tr></thead><tbody>'
+      + as.items.map(function(x){ var t=ARR_ITEM[x.state]; return '<tr><td class="num">'+fmtDate(x.it.date)+'</td><td>'+(x.it.kind==="charge"?"Finance charge":"Instalment")+'</td><td class="r num">'+money(x.it.amount)+'</td><td class="r"><span class="tag '+t[0]+'">'+t[1]+'</span></td></tr>'; }).join("")
+      + '</tbody></table>'
+      + '<p style="font-size:12px;color:var(--muted);margin:6px 0">Payments from '+esc(fmtDate(as.arr.startDate))+' pay the principal first, then the finance charge.</p>'
+      + '<button class="btn ghost sm" id="dlArrCancel">Cancel arrangement</button>';
+  }
+  function cancelArrangement(loanId){
+    if(!confirm("Cancel this payment arrangement? Do this only if it was made by mistake or replaced. Payments since it started go back to paying the finance charge first.")) return;
+    commit(function(data){ var x=data.loans.find(function(y){ return y.id===loanId; }); if(!x||!Array.isArray(x.arrangements)) return;
+      x.arrangements.forEach(function(a){ if(!a.cancelledAt) a.cancelledAt=new Date().toISOString(); }); }, "Arrangement cancelled.");
+  }
+  function openArrangementForm(loanId){
+    var r=rows.find(function(x){ return x.loan.id===loanId; }); if(!r) return;
+    if(r.outstanding<=0){ toast("This loan is already settled.","err"); return; }
+    closeDrawer();
+    var today=todayISO(), prin=num(r.principalOutstanding), chg=num(r.outstanding-prin);
+    var target=prin>0?prin:r.outstanding, chargeRow=prin>0&&chg>0;
+    var first=nextPayday(String(Number(String(r.loan.dueDate).slice(8,10))), today);
+    var body='<p style="font-size:12.5px;color:var(--muted);margin:0 0 12px">'+esc(clientName(r.loan.clientId))+' owes '+money(r.outstanding)+': '+money(prin)+' principal and '+money(chg)+' finance charge. The instalments repay the principal first'+(chargeRow?'; the finance charge is paid last, by a date you set':'')+'. No fees or interest are added.</p>'
+      +'<div class="field row"><div><label>Instalments</label><input id="f_an" class="num" type="number" min="1" max="12" step="1" value="3"></div><div><label>How often</label><select id="f_afr">'+Object.keys(ARR_FREQ).map(function(k){ return '<option value="'+k+'">'+ARR_FREQ[k]+'</option>'; }).join("")+'</select></div></div>'
+      +'<div class="field"><label>First payment</label><input id="f_af" type="date" value="'+first+'"></div>'
+      +'<div id="f_arows"></div>'
+      +(chargeRow?'<div class="field row"><div style="align-self:center;font-size:13px"><b>Finance charge '+money(chg)+'</b><br><span style="color:var(--muted)">paid by</span></div><div><input id="f_acd" type="date" aria-label="Finance charge paid by"></div></div>':'')
+      +'<p id="f_asum" style="font-size:12.5px;margin:6px 0 0"></p><div class="formerr" id="f_err"></div>';
+    openModal("Payment arrangement", body, "Show letter", function(){
+      var n=Number(fval("f_an"))||0, inst=[], prev=today, bad="";
+      for(var i=0;i<n;i++){
+        var d=fval("f_ad_"+i), a=num(fval("f_aa_"+i));
+        if(!d||d<=prev){ bad=i?"Each payment date must be after the one before.":"The first payment must be after today."; break; }
+        if(!(a>0)){ bad="Every instalment needs an amount."; break; }
+        inst.push({date:d, amount:a, kind:prin>0?"principal":"balance"}); prev=d;
+      }
+      if(!bad&&!n) bad="Enter at least one instalment.";
+      var sum=num(inst.reduce(function(s,x){ return s+x.amount; },0));
+      if(!bad&&Math.abs(sum-target)>0.005) bad="The instalments add up to "+money(sum)+"; they must add up to "+money(target)+".";
+      if(!bad&&chargeRow){ var cd=fval("f_acd"); if(!cd||cd<prev) bad="The finance charge date must be on or after the last instalment."; else inst.push({date:cd, amount:chg, kind:"charge"}); }
+      if(bad){ ferr(bad); return; }
+      var plan={ startDate:today, balance:num(r.outstanding), principal:prin, charges:chg, instalments:inst, freq:fval("f_afr") };
+      closeModal(); trimmedSignature().then(function(sig){
+        var doc=arrangementLetterParts(r, plan, sig);
+        doc.sendLabel="Send to client to sign";
+        doc.send=function(btn){ sendArrangement(r, plan, doc, btn); };
+        showDocument(doc);
+      });
+    });
+    function fill(){
+      var n=Math.min(12,Math.max(1,Math.floor(Number(fval("f_an"))||1))), f=fval("f_af")||first, fr=fval("f_afr");
+      var each=Math.floor(target/n), h='';
+      for(var i=0;i<n;i++){
+        var amt=i===n-1?num(target-each*(n-1)):each;
+        h+='<div class="field row"><div><label>Payment '+(i+1)+' by</label><input id="f_ad_'+i+'" type="date" value="'+arrStep(f,fr,i)+'"></div><div><label>Amount (N$)</label><input id="f_aa_'+i+'" class="num" type="number" min="0" step="0.01" value="'+amt+'"></div></div>';
+      }
+      $("f_arows").innerHTML=h;
+      if($("f_acd")) $("f_acd").value=arrStep(arrStep(f,fr,n-1),"monthly",1);
+      total();
+      Array.prototype.forEach.call($("f_arows").querySelectorAll("input"),function(el){ el.addEventListener("input",total); });
+    }
+    function total(){
+      var n=Math.min(12,Math.max(1,Math.floor(Number(fval("f_an"))||1))), s=0;
+      for(var i=0;i<n;i++) s+=num(fval("f_aa_"+i));
+      s=num(s); var ok=Math.abs(s-target)<=0.005;
+      $("f_asum").innerHTML='Instalments add up to <b class="num">'+money(s)+'</b> of '+money(target)+(ok?' ✓':' · <span style="color:var(--bad)">'+money(num(target-s))+' left to place</span>');
+    }
+    ["f_an","f_af","f_afr"].forEach(function(id){ $(id).addEventListener("change",fill); });
+    fill();
+  }
+  function arrangementLetterParts(r, plan, sig){
+    var co=company(), l=r.loan, cl=client(l.clientId)||{}, M=function(n){ return esc(money(n)); }, ref=letterRef(l), biz=esc(co.tradingAs||co.legalName);
+    var last=plan.instalments[plan.instalments.length-1];
+    var sched=plan.instalments.map(function(it,i){ return '<tr><td style="width:6%">'+(i+1)+'</td><td>'+esc(fmtLong(it.date))+'</td><td>'+(it.kind==="charge"?"Remaining finance charge":it.kind==="principal"?"Capital (amount lent)":"Balance")+'</td><td style="text-align:right;white-space:nowrap">'+M(it.amount)+'</td></tr>'; }).join("");
+    var sheet='<div class="sheet pas">'
+      +'<div class="head"><div>'+logoSvg()+'</div><div class="biz">'+letterBizLines(co).join("")+'</div></div>'
+      +'<h1>Acknowledgement of debt and payment arrangement</h1><p class="sub">'+esc(fmtLong(plan.startDate))+' · Reference '+esc(ref)+'</p>'
+      +'<table class="four">'+docRow2("Debtor",'<strong>'+esc(cl.name||"")+'</strong>',"ID or passport",esc(cl.nationalId||"—"))
+        +docRow2("Cellphone",esc(cl.phone||"—"),"Address",esc(cl.address||"—"))
+        +docRow2("Creditor",biz+(co.cc?' (Reg. No. '+esc(co.cc)+')':''),"Loan",esc(ref)+' · paid out '+esc(fmtLong(l.issueDate)))+'</table>'
+      +'<h2>1. The debt</h2>'
+      +'<table>'+docLine("A","Amount lent to me",M(l.principal))
+        +docLine("B","Finance charge (as in my loan agreement)",M(r.rev))
+        +docLine("C","Total I had to repay on "+esc(fmtLong(l.dueDate))+" (A + B)",M(r.totalDue))
+        +docLine("D","Paid so far",M(r.paid))
+        +docLine("E","Amount I owe now (C − D)",M(plan.balance),1)+'</table>'
+      +'<p>I, <strong>'+esc(cl.name||"")+'</strong>, acknowledge that I owe '+biz+' <strong>'+M(plan.balance)+'</strong> (<em>'+esc(amountInWords(plan.balance))+'</em>)'
+        +(plan.principal>0&&plan.charges>0?', made up of '+M(plan.principal)+' capital and '+M(plan.charges)+' finance charge,':'')+' and that this amount is due and payable. '+biz+' agrees that I may pay it as set out below.</p>'
+      +'<h2>2. Payment plan</h2>'
+      +'<table><tr style="font-weight:700"><td>#</td><td>Pay on or before</td><td>For</td><td style="text-align:right">Amount</td></tr>'+sched
+        +'<tr style="font-weight:700"><td></td><td colspan="2">Total</td><td style="text-align:right;white-space:nowrap">'+M(plan.balance)+'</td></tr></table>'
+      +'<p>Pay in cash at our office (get a receipt) or by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
+      +'<h2>3. Terms</h2><ol>'
+      +'<li><strong>No extra charges.</strong> No fees, interest or other charges are added. '+M(plan.balance)+' is all I owe, unless a court orders costs.</li>'
+      +'<li><strong>How my payments are used.</strong> From the date of this arrangement, every payment I make goes first to the capital (the amount lent to me) and then to the finance charge. This replaces the order of payment in my loan agreement.</li>'
+      +'<li><strong>If I miss a payment.</strong> <strong>If any payment above is not paid in full on or before its date, this arrangement ends immediately and the whole unpaid balance becomes due at once. There is no grace period. '+biz+' may then, without further notice or demand, hand my account to a debt collector or attorney to recover it and report it to a registered credit bureau.</strong> Legal costs are payable only as a court allows.</li>'
+      +'<li><strong>Paying early.</strong> I may pay more, or pay earlier, at any time.</li>'
+      +'<li><strong>Acknowledgement of debt.</strong> This is a written acknowledgement of my debt. It interrupts prescription under the Prescription Act 68 of 1969, and '+biz+' may rely on it in court.</li>'
+      +'<li><strong>Changes.</strong> This arrangement can be changed only in writing, signed by both of us. If '+biz+' accepts a late or short payment, it does not give up any of its rights.</li>'
+      +'<li><strong>My declaration.</strong> I have read and understood this arrangement, I sign it freely and voluntarily, and I can afford these payments.</li>'
+      +'<li><strong>Signing electronically.</strong> I sign this on my phone. My typed name and signature, with the date and time recorded, count as my signature on paper.</li>'
+      +'</ol>'
+      +'<h2>4. Signatures</h2>'
+      +'<div class="sigrow two"><div class="sigc"><div class="sigspace" style="height:auto;min-height:46px;display:block"><!--BORROWER-SIGNATURE--></div><div class="sigrule"></div><div class="signame">'+esc(cl.name||"")+'</div><div class="muted">Debtor</div></div>'
+      +sigCol(sig, co.officer, 'For '+biz+(co.officerCapacity?' · '+esc(co.officerCapacity):''))
+      +'<div class="stampc">'+stampSvg(co)+'</div></div>'
+      +'</div>';
+    return { title:"Payment arrangement — "+(cl.name||ref), css:onePageCss(), sheet:sheet, last:last };
+  }
+  function sendArrangement(r, plan, doc, btn){
+    var l=r.loan, cl=client(l.clientId)||{}, ref=letterRef(l);
+    var w=null; try{ w=window.open("about:blank","_blank"); }catch(e){}
+    btn.disabled=true; btn.textContent="Saving…";
+    var first=plan.instalments[0];
+    appApi("POST","/v2/admin/letters",{ html:standalonePage(doc), loanRef:ref, clientName:cl.name||"", amount:plan.balance, payBy:first.date, kind:"arrangement", requireSignature:true }).then(function(res){
+      btn.disabled=false; btn.textContent="Send again";
+      if(!res._ok){ if(w) w.close(); toast(res.error||"Couldn't save the arrangement.","err"); return; }
+      var text="Hello "+firstName(cl.name)+", this is QuickServe Cashloan. Here is the payment arrangement we agreed for your loan "+ref+" ("+money(plan.balance)+").\n\n"
+        +"Please read it carefully and sign it with your finger: "+res.link+"\n\n"
+        +"Your first payment of "+money(first.amount)+" is due on "+fmtLong(first.date)+". If any payment is missed, the full balance becomes due at once. The link works for "+res.days+" days.";
+      var phone=waPhone(cl.phone||"");
+      var link=phone?"https://wa.me/"+phone+"?text="+encodeURIComponent(text):"https://wa.me/?text="+encodeURIComponent(text);
+      if(w) w.location.href=link; else window.open(link,"_blank");
+      var by=(session()||{}).email||"", at=new Date().toISOString();
+      var arr={ id:uid("arr"), letterId:res.id, startDate:plan.startDate, createdAt:at, by:by, balance:plan.balance, principal:plan.principal, charges:plan.charges, freq:plan.freq, instalments:plan.instalments };
+      var rec={ id:uid("contact"), date:todayISO(), method:"Payment arrangement", note:"Payment arrangement sent to sign: "+plan.instalments.length+" payments, "+money(first.amount)+" first on "+fmtDate(first.date)+", all paid by "+fmtDate(doc.last.date), promiseDate:"", promiseAmount:0, by:by, createdAt:at };
+      commit(function(data){ var x=data.loans.find(function(y){ return y.id===l.id; }); if(!x) return;
+        if(!Array.isArray(x.arrangements)) x.arrangements=[];
+        x.arrangements.forEach(function(a){ if(!a.cancelledAt) a.cancelledAt=at; });
+        x.arrangements.push(arr);
+        if(!Array.isArray(x.collections)) x.collections=[]; x.collections.push(rec); }, "Arrangement saved. WhatsApp is open with the link.");
+      closeDocument();
     });
   }
 
