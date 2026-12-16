@@ -582,6 +582,19 @@ test("payment arrangements: the client signs the letter on its private link", as
   assert.equal((await sign({ name: "Panduleni Shaduka", agree: true, signature: sigPng }, { "X-Letter-Token": dt })).status, 409);
 });
 
+test("while closed, no new applications; ones handed in carry on", async () => {
+  const env = makeEnv();
+  const d = await (await call(env, "POST", "/v2/applications", { body: { ...details, amount: "1000" } })).json();
+  env.APPLICATIONS_OPEN = "no";
+  const r = await call(env, "POST", "/v2/applications", { body: { ...details, amount: "1000" } });
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).code, "closed");
+  const up = { "X-Upload-Token": d.uploadToken };
+  assert.equal((await call(env, "POST", `/v2/applications/${d.reference}/submit`, { body: consent, headers: up })).status, 503, "a draft can't be handed in");
+  env.APPLICATIONS_OPEN = "yes";
+  assert.equal((await call(env, "POST", "/v2/applications", { body: { ...details, amount: "1000" } })).status, 201);
+});
+
 test("CORS only answers the website and the admin console", async () => {
   const env = makeEnv();
   const ok = await call(env, "OPTIONS", "/v2/applications", { headers: { Origin: "https://admin.quickserve.group" } });

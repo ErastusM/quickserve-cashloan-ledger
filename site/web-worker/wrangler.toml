@@ -16,6 +16,8 @@ routes = [
 ]
 
 # SITE_MODE: "live" = the full site; "soon" = quickserve.group shows only the
-# coming-soon page (preview.quickserve.group keeps the full site for staff).
+# coming-soon page; "closed" = the business is closed: a notice on every page
+# and /apply shows it instead of the form (preview.quickserve.group keeps the
+# full site for staff).
 [vars]
-SITE_MODE = "live"
+SITE_MODE = "closed"

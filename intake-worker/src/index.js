@@ -251,7 +251,16 @@ async function readJson(request) {
 
 // ---- public: draft → files → submit -----------------------------------------
 
+// APPLICATIONS_OPEN = "no" closes the door to new applications (the business
+// is closed). Applications already handed in carry on as normal.
+function requireOpen(env) {
+  if (String(env.APPLICATIONS_OPEN || "yes") === "no") {
+    throw new HttpError(503, "We're closed for the festive season and not taking new applications. We'll announce on our website and WhatsApp when we reopen.", { code: "closed" });
+  }
+}
+
 async function createDraft(request, env) {
+  requireOpen(env);
   // Check the details first, so a typo doesn't use up the applicant's
   // security check or count against their hourly limit.
   const body = await readJson(request);
@@ -342,6 +351,7 @@ async function deleteDraftFile(request, env, id, fileId) {
 }
 
 async function submit(request, env, id, ctx) {
+  requireOpen(env);
   const app = await requireToken(request, env, id, "X-Upload-Token", "upload_token_hash");
   if (app.status !== "draft") throw new HttpError(409, "This application has already been handed in.");
   const body = await readJson(request);
