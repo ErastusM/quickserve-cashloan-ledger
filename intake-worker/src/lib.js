@@ -158,7 +158,9 @@ export function validateApplication(input, env) {
     purpose: text(input.purpose, 60),
     amount_cents: cents(input.amount),
     term: "payday",
-    interest_rate_bp: rateBp
+    interest_rate_bp: rateBp,
+    // "Do you know anyone who owns or works at QuickServe?" (Operations Policy)
+    connected_declared: input.knowsStaff === "yes" ? text(input.knowsStaffWho, 160) : null
   };
 
   if (row.full_name.length < 3) errors.fullName = "Enter your full name as it is on your ID.";
@@ -177,6 +179,7 @@ export function validateApplication(input, env) {
   if (input.kinPhone && !row.kin_phone) errors.kinPhone = "Check your next of kin's number.";
   if (!row.kin_phone) errors.kinPhone = errors.kinPhone || "Enter your next of kin's number.";
   if (!row.purpose) errors.purpose = "Tell us what the loan is for.";
+  if (input.knowsStaff === "yes" && String(row.connected_declared || "").length < 3) errors.knowsStaffWho = "Tell us who you know at QuickServe and how.";
   if (!row.amount_cents || row.amount_cents < minN * 100 || row.amount_cents > maxN * 100) {
     errors.amount = `Choose an amount from N$ ${minN} to N$ ${maxN}.`;
   }

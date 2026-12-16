@@ -126,6 +126,7 @@ async function route(request, env, ctx) {
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "POST") return issueAgreement(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/agreement$/)) && m === "GET") return readAgreementStaff(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/recommend$/)) && m === "POST") return recommend(request, env, staff, p[1]);
+    if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/connected$/)) && m === "PUT") return markConnected(request, env, staff, p[1]);
     if ((p = path.match(/^\/v2\/admin\/applications\/(QSA-\d{4}-\d{4,5})\/converted$/)) && m === "POST") return markConverted(request, env, staff, p[1], ctx);
   }
 
@@ -884,6 +885,7 @@ async function setStatus(request, env, staff, id) {
       ? "The saved affordability assessment shows no disposable income, so the application must be declined."
       : "The saved affordability assessment fails a regulatory check, so it can't be approved.", { code: "assessment_fails" });
   }
+  if (to === "approved") await policyCheck(env, app, staff, sheet);
   const note = String(body.note || "").trim().slice(0, 1000) || null;
   const t = now();
   const decided = to === "approved" || to === "declined";
@@ -948,6 +950,54 @@ async function whatsappSent(request, env, staff, id) {
   return json(request, env, { ok: true });
 }
 
+// ---- operations policy (from POLICY_START, 1 January 2027) -------------------
+// The hard rules of the Operations Policy (document 12) that no one can
+// override: full documents, the saved assessment, the salary limit, two
+// people on every loan, and no approving a loan for someone you're connected
+// to. Changing a number here is a code change, on purpose.
+const POLICY_SALARY_PCT = 30;
+function policyOn(env) { return now().slice(0, 10) >= String(env.POLICY_START || "2027-01-01"); }
+async function policyCheck(env, app, staff, sheet) {
+  if (!policyOn(env)) return;
+  const refuse = (msg, code) => { throw new HttpError(409, msg, { code }); };
+  const { results } = await env.DB.prepare(`SELECT DISTINCT kind FROM application_files WHERE application_id = ?`).bind(app.id).all();
+  const kinds = results.map((r) => r.kind);
+  const missing = [["id", "ID or passport"], ["payslip", "latest payslip"], ["bank", "3-month bank statement"]].filter(([k]) => !kinds.includes(k)).map(([, n]) => n);
+  if (missing.length) refuse("The policy needs every document before a decision. Missing: " + missing.join(", ") + ".", "policy_documents");
+  if (!sheet || sheet.v !== 2) refuse("Save the affordability assessment before approving.", "policy_assessment");
+  const netPay = Number(sheet.A6) || 0, limit = Math.floor(netPay * 100 * POLICY_SALARY_PCT / 100); // in cents
+  if (!(netPay > 0) || app.total_cents > limit) {
+    refuse(`The repayment (N$ ${(app.total_cents / 100).toFixed(2)}) is more than ${POLICY_SALARY_PCT}% of verified net pay`
+      + (netPay > 0 ? ` (N$ ${(limit / 100).toFixed(2)} of N$ ${netPay.toFixed(2)})` : "") + ". Offer a smaller amount or decline.", "policy_salary");
+  }
+  const to = app.connected_to || "";
+  if ((to === "owner" && staff.role === "owner") || (to === "staff:" + staff.email)) {
+    refuse("You're connected to this applicant, so you can't approve it. Another person must decide.", "policy_connected");
+  }
+  // Two people: an owner's approval rests on the analyst's recommendation,
+  // unless the analyst is the one connected to the applicant.
+  if (staff.role === "owner" && !to.startsWith("staff:")) {
+    if (app.recommendation !== "approve" || !app.recommended_by || app.recommended_by === staff.email) {
+      refuse("The credit analyst must recommend this loan before the owner can approve it.", "policy_two_people");
+    }
+  }
+}
+// Staff flag an applicant who is connected to the business: the owner, a
+// staff member (staff:<email>), a member (partner) or someone else close.
+async function markConnected(request, env, staff, id) {
+  const app = await loadApp(env, id);
+  const body = await readJson(request);
+  const to = String(body.connectedTo || "");
+  if (!/^(owner|member|other|staff:[^\s@]+@[^\s@]+\.[^\s@]+)$/.test(to)) throw new HttpError(400, "Who is the applicant connected to?");
+  const rel = String(body.relationship || "").trim().slice(0, 160);
+  if (rel.length < 3) throw new HttpError(400, "Say how they're connected, for example \u201ccousin\u201d or \u201cfriend\u201d.");
+  const t = now();
+  await env.DB.prepare(`UPDATE applications SET connected_to = ?, connected_relationship = ?, connected_by = ?, connected_at = ?, updated_at = ? WHERE id = ?`)
+    .bind(to, rel, staff.email, t, t, app.id).run();
+  await event(env, app.id, "staff:" + staff.email, "connected", { connectedTo: to, relationship: rel });
+  return json(request, env, { ok: true });
+}
+
 async function recommend(request, env, staff, id) {
   const app = await loadApp(env, id);
   if (!["new", "in_review", "info_requested"].includes(app.status)) throw new HttpError(409, `Can't recommend an application that is ${app.status}.`);
@@ -956,6 +1006,7 @@ async function recommend(request, env, staff, id) {
   if (!["approve", "decline"].includes(rec)) throw new HttpError(400, "Recommend approve or decline.");
   const note = String(body.note || "").trim().slice(0, 1000);
   if (!note) throw new HttpError(400, "Add a short note on why, for the owner.");
+  if (app.connected_to === "staff:" + staff.email) throw new HttpError(409, "You're connected to this applicant, so the owner decides it alone.", { code: "policy_connected" });
   const t = now();
   await env.DB.prepare(
     `UPDATE applications SET recommendation = ?, recommendation_note = ?, recommended_by = ?, recommended_at = ?,

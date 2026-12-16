@@ -224,7 +224,12 @@ td.r,th.r{text-align:right}
 .pill{font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:.05em; text-transform:uppercase; padding:2px 8px; border-radius:4px; border:1px solid currentColor; display:inline-block}
 .pill.active{color:var(--accent)} .pill.paid{color:var(--good)} .pill.overdue{color:var(--bad)}
 .pill.waiting{color:var(--warn)}
-body.analyst .navitem:not([data-route="applications"]){display:none}
+body.analyst .navitem:not([data-route="applications"]):not([data-route="clients"]):not([data-route="loans"]):not([data-route="payments"]):not([data-route="collections"]){display:none}
+body.analyst.nobook .navitem:not([data-route="applications"]){display:none}
+body.analyst .oo{display:none!important}
+.policybox{border:1px solid var(--line);border-left:4px solid var(--steel);border-radius:6px;padding:10px 14px;margin:0 0 16px;font-size:13px;background:var(--surface-2)}
+.policybox.bad{border-left-color:var(--bad)} .policybox.warn{border-left-color:var(--warn)}
+.nextstep{font-size:11.5px;font-weight:600;white-space:nowrap} .nextstep.now{color:var(--bad)} .nextstep.soon{color:var(--warn)} .nextstep.ok{color:var(--muted)}
 body.analyst #printBtn{display:none}
 .pill.aud-added{color:var(--steel)} .pill.aud-edited{color:var(--warn)} .pill.aud-deleted{color:var(--bad)} .pill.aud-activity{color:var(--muted)}
 .audintro{font-size:12.5px; line-height:1.55; padding:10px 12px; border:1px solid var(--line); border-radius:8px; margin:6px 0 10px; background:var(--surface)}
@@ -878,6 +883,8 @@ body.doc-open{overflow:hidden}
   function pullLedger(){
     return token().then(function(t){
       if(!t) return {auth:false};
+      if(isAnalyst()) return apiSB("/rest/v1/rpc/analyst_book",{method:"POST",headers:{Authorization:"Bearer "+t},body:"{}"})
+        .then(function(r){ if(!r.ok) return {error:r.status===404?"not shared":"read "+r.status}; return r.json().then(function(j){ return {row:(j&&j.data)?{data:j.data,rev:j.rev}:null}; }); });
       return apiSB("/rest/v1/ledger?id=eq.main&select=data,rev",{headers:{Authorization:"Bearer "+t}})
         .then(function(r){ if(!r.ok) return {error:"read "+r.status}; return r.json().then(function(a){ return {row:a[0]||null}; }); });
     });
@@ -886,6 +893,11 @@ body.doc-open{overflow:hidden}
   function patchLedger(data, expectedRev){
     return token().then(function(t){
       if(!t) return {auth:false};
+      if(isAnalyst()) return apiSB("/rest/v1/rpc/analyst_save",{method:"POST",headers:{Authorization:"Bearer "+t},body:JSON.stringify({p_data:data,p_rev:expectedRev})})
+        .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){
+          if(!r.ok) return {error:(j&&j.message)||("write "+r.status)};
+          if(j&&j.conflict) return {conflict:true};
+          return {row:{data:j.data,rev:j.rev}}; }); });
       var body=JSON.stringify({ data:data, rev:expectedRev+1, updated_at:new Date().toISOString(), updated_by:(session()||{}).email||"" });
       return apiSB("/rest/v1/ledger?id=eq.main&rev=eq."+expectedRev,{method:"PATCH",headers:{Authorization:"Bearer "+t,Prefer:"return=representation"},body:body})
         .then(function(r){ if(!r.ok) return {error:"write "+r.status}; return r.json().then(function(a){ if(!a||!a.length) return {conflict:true}; return {row:a[0]}; }); });
@@ -919,7 +931,7 @@ body.doc-open{overflow:hidden}
   // ---- routing ----
   var TITLES={dashboard:"Dashboard",accounts:"Accounts",applications:"Applications",clients:"Clients",loans:"Loans",payments:"Payments",expenses:"Expenses",reports:"Reports",projections:"Projections",settings:"Settings",collections:"Collections",pnl:"Profit & loss",members:"Members & distributions",history:"History & backups",audit:"Audit trail",appaudit:"Application audit"};
   function go(r){
-    if(me.role==="analyst") r="applications";
+    if(isAnalyst() && (ui.noBook || ANALYST_ROUTES.indexOf(r)<0)) r="applications";
     if(ui.deepApp && r==="applications"){ ui.appId=ui.deepApp; ui.deepApp=null; }
     else if(r!=="applications"||route!=="applications") ui.appId=null;
     route=r; if(location.hash!=="#"+r) location.hash=r;
@@ -1020,6 +1032,12 @@ body.doc-open{overflow:hidden}
       txt:'<b>'+pr.broken+' promise'+(pr.broken>1?'s':'')+' to pay</b> not kept — follow up.'});
     if(pr.today) items.push({tag:"info",label:"Promise",go:function(){ui.colFilter="promises";go("collections");},
       txt:'<b>'+pr.today+' promise'+(pr.today>1?'s':'')+' to pay</b> due today.'});
+    var toCheck=(state.payments||[]).filter(function(p){ return p.recordedBy && !p.reconciledAt; });
+    if(toCheck.length) items.push({tag:"warn",label:"Check",go:function(){ go("payments"); },
+      txt:'<b>'+toCheck.length+' repayment'+(toCheck.length===1?'':'s')+'</b> recorded by staff ('+money(toCheck.reduce(function(s,p){ return s+num(p.amount); },0))+') not yet checked against the bank.'});
+    var rec=(state.settings||{}).lastReconciled, recAge=rec&&rec.date?daysBetween(rec.date,todayISO()):null;
+    if(recAge===null||recAge>RECONCILE_DAYS) items.push({tag:"warn",label:"Bank",go:function(){ go("accounts"); },
+      txt: recAge===null ? '<b>The bank hasn’t been reconciled in the portal yet.</b> Reconcile it every month (Accounts → Reconcile).' : 'The bank was last reconciled <b>'+recAge+' days ago</b>. Reconcile it every month.'});
     var bk=backupAge();
     var mp=membersCfg();
     var mpos=mp?memberPosition():null;
@@ -1255,6 +1273,7 @@ body.doc-open{overflow:hidden}
       if(!dt){ ferr("Pick the date of that balance."); return; }
       ferr("");
       var bank=num(raw), ledger=accountBalances(dt)[id]||0, diff=num(ledger-bank);
+      saveLedger(function(data){ if(!data.settings||typeof data.settings!=="object") data.settings={}; data.settings.lastReconciled={ date:dt, accountId:id, difference:diff, at:new Date().toISOString() }; });
       var box=$("f_recres"), html;
       if(Math.abs(diff)<0.005){ html='<div class="recres ok"><b>Balanced.</b> The ledger and the bank both show '+money(bank)+' at '+fmtDate(dt)+'.</div>'; }
       else if(diff>0){ html='<div class="recres warn">The ledger expects <b>'+money(ledger)+'</b>; the bank shows <b>'+money(bank)+'</b>. The bank has <b>'+money(diff)+' less</b> — usually bank charges, a loan paid from this account but recorded against another, or money out that isn\'t in the ledger yet.'
@@ -1285,7 +1304,7 @@ body.doc-open{overflow:hidden}
         +'<td class="r num">'+ag.openCount+'</td>'
         +'<td class="r num">'+(ag.outstanding>0?money(ag.outstanding):"—")+'</td></tr>';
     }).join("");
-    c.innerHTML=searchbar("clientQ","Search name, phone, ID, employer…",'<div class="seg"><button data-cl="all" class="'+(ui.clientLate?"":"on")+'">All</button><button data-cl="late" class="'+(ui.clientLate?"on":"")+'">Late payers ('+nLate+')</button></div><button class="btn sm" id="newClientBtn">+ New client</button>')
+    c.innerHTML=searchbar("clientQ","Search name, phone, ID, employer…",'<div class="seg"><button data-cl="all" class="'+(ui.clientLate?"":"on")+'">All</button><button data-cl="late" class="'+(ui.clientLate?"on":"")+'">Late payers ('+nLate+')</button></div><button class="btn sm oo" id="newClientBtn">+ New client</button>')
       + '<div class="panel"><div class="ph"><h3>Clients</h3><span class="n">'+list.length+'</span></div>'
       + '<div class="table-scroll"><table><thead><tr><th>Client</th><th>Score</th><th>National ID</th><th>Employer</th><th class="r">Open</th><th class="r">Outstanding</th></tr></thead><tbody>'
       + (body||'<tr><td colspan="6" class="empty">No clients match.</td></tr>') + '</tbody></table></div></div>';
@@ -1315,7 +1334,7 @@ body.doc-open{overflow:hidden}
     var segs=[["open","Open"],["active","Active"],["overdue","Overdue"],["paid","Settled"],["all","All"]];
     c.innerHTML='<div class="toolbar"><div class="seg">'
       + segs.map(function(s){return '<button data-lf="'+s[0]+'" class="'+(f===s[0]?"on":"")+'">'+s[1]+'</button>';}).join("")
-      + '</div><div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg><input id="q_loanQ" placeholder="Search loans…" value="'+esc(ui.loanQ)+'"></div><button class="btn sm" id="newLoanBtn">+ New loan</button></div>'
+      + '</div><div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4-4"/></svg><input id="q_loanQ" placeholder="Search loans…" value="'+esc(ui.loanQ)+'"></div><button class="btn sm oo" id="newLoanBtn">+ New loan</button></div>'
       + '<div class="panel"><div class="ph"><h3>Loans</h3><span class="n">'+list.length+'</span></div>'
       + '<div class="table-scroll"><table><thead><tr><th>Client</th><th class="r">Principal</th><th>Issued</th><th>Due</th><th class="r">Outstanding</th><th>Status</th></tr></thead><tbody>'
       + (body||'<tr><td colspan="6" class="empty">No loans in this view.</td></tr>') + '</tbody></table></div></div>';
@@ -1333,19 +1352,43 @@ body.doc-open{overflow:hidden}
       .filter(function(x){ return [x.name,x.p.method,x.p.reference,x.p.amount].join(" ").toLowerCase().indexOf(q)>=0; });
     setSub(list.length+" payment"+(list.length===1?"":"s"));
     var total=list.reduce(function(s,x){return s+num(x.p.amount);},0);
+    var toCheck=(state.payments||[]).filter(function(p){ return p.recordedBy && !p.reconciledAt; });
     var body=list.map(function(x){
       var pl=x.loan?paymentLateDays(x.loan,x.p.date):0;
-      return '<tr'+(x.loan?' class="rowlink" data-loan="'+esc(x.loan.id)+'"':'')+'><td class="who-cell"><b>'+esc(x.name)+(x.loan?lateFlag(x.loan.clientId):'')+'</b><span>'+esc(x.p.method||"—")+(x.p.reference?" · "+esc(x.p.reference):"")+(multiAccounts()?" · into "+esc(accountNameById(acctOf(x.p))):"")+(pl?' · '+lateTag(pl):'')+'</span></td>'
+      return '<tr'+(x.loan?' class="rowlink" data-loan="'+esc(x.loan.id)+'"':'')+'><td class="who-cell"><b>'+esc(x.name)+(x.loan?lateFlag(x.loan.clientId):'')+'</b><span>'+esc(x.p.method||"—")+(x.p.reference?" · "+esc(x.p.reference):"")+(multiAccounts()?" · into "+esc(accountNameById(acctOf(x.p))):"")+(pl?' · '+lateTag(pl):'')+(x.p.recordedBy?' · by '+esc(x.p.recordedBy)+(x.p.reconciledAt?' · checked':' · <b style="color:var(--warn)">not checked yet</b>'):'')+'</span></td>'
         +'<td class="num">'+fmtDate(x.p.date)+'</td>'
         +'<td class="r num">'+money(x.p.amount)+'</td></tr>';
     }).join("");
+    var checkHtml = isOwner() && toCheck.length ? '<div class="panel" style="margin-bottom:16px;border-color:var(--warn)"><div class="ph"><h3>Repayments to check</h3><span class="n">'+toCheck.length+' recorded by staff · tick each one off against the bank statement</span></div>'
+      + '<div class="table-scroll"><table><thead><tr><th>Client</th><th>Date</th><th>Recorded by</th><th class="r">Amount</th><th></th></tr></thead><tbody>'
+      + toCheck.slice().sort(function(a,b){ return String(a.date).localeCompare(String(b.date)); }).map(function(p){ var l=state.loans.find(function(x){ return x.id===p.loanId; });
+          return '<tr><td class="who-cell"><b>'+esc(l?clientName(l.clientId):"—")+'</b><span>'+esc([l&&l.ref, p.method, p.reference].filter(Boolean).join(" · "))+'</span></td><td class="num">'+fmtDate(p.date)+'</td><td>'+esc(p.recordedBy)+'</td><td class="r num">'+money(p.amount)+'</td>'
+            + '<td class="r"><button class="btn sm" data-pcheck="'+esc(p.id)+'">Mark checked</button></td></tr>'; }).join("")
+      + '</tbody></table></div></div>' : '';
     c.innerHTML=searchbar("payQ","Search payments…",'<button class="btn sm" id="newPayBtn">+ Record payment</button>')
-      + '<div class="panel"><div class="ph"><h3>Payments received</h3><span class="n">'+money(total)+'</span></div>'
+      + checkHtml
+      + '<div class="panel"><div class="ph"><h3>Payments received</h3><span class="n">'+(isOwner()?money(total):list.length)+'</span></div>'
       + '<div class="table-scroll"><table><thead><tr><th>Client</th><th>Date</th><th class="r">Amount</th></tr></thead><tbody>'
       + (body||'<tr><td colspan="3" class="empty">No payments.</td></tr>') + '</tbody></table></div></div>';
     wireSearch("payQ");
     wireRows(c,"loan",openLoan);
     var npb=$("newPayBtn"); if(npb) npb.addEventListener("click",function(){ openPaymentForm(""); });
+    Array.prototype.forEach.call(c.querySelectorAll("[data-pcheck]"),function(b){ b.addEventListener("click",function(){ openCheckPayment(b.getAttribute("data-pcheck")); }); });
+  }
+  // The owner ticks a repayment recorded by staff off against the bank, and
+  // puts it in the account it actually went into.
+  function openCheckPayment(id){
+    if(!ownerOnly("Checking repayments")) return;
+    var p=(state.payments||[]).find(function(x){ return x.id===id; }); if(!p) return;
+    var l=state.loans.find(function(x){ return x.id===p.loanId; });
+    openModal("Check repayment",
+      '<p style="margin:0 0 10px"><b>'+money(p.amount)+'</b> from '+esc(l?clientName(l.clientId):"—")+' on '+esc(fmtDate(p.date))+(p.reference?' · ref '+esc(p.reference):'')+', recorded by '+esc(p.recordedBy)+'.</p>'
+      + accountSelectHtml("f_ckacct", p.accountId||preferredAccountId(), "It's on the statement of")
+      + '<p style="font-size:12.5px;color:var(--muted);margin:4px 0 0">Only mark it checked once you can see the money on the bank statement. If it isn’t there, ask the analyst and delete the payment from the loan.</p><div class="formerr" id="f_err"></div>',
+      "It's in the bank", function(){
+        var acct=fval("f_ckacct"), at=new Date().toISOString(), by=(session()||{}).email||"";
+        commit(function(data){ var x=(data.payments||[]).find(function(y){ return y.id===id; }); if(!x) return; x.accountId=acct; x.reconciledAt=at; x.reconciledBy=by; }, "Repayment checked against the bank.");
+      });
   }
 
   // ---- expenses ----
@@ -1508,6 +1551,69 @@ body.doc-open{overflow:hidden}
     return appApi("GET","/v2/admin/me").then(function(r){ if(r._ok) me={ role:r.role||"owner", email:r.email||"", approvalLimit:r.approvalLimit }; return me; });
   }
   function isOwner(){ return me.role==="owner"; }
+  function isAnalyst(){ return me.role==="analyst"; }
+  // ---- Operations Policy and Procedures 2027 (pack document 12) ----
+  // The service enforces the approval rules (documents, salary limit, two
+  // people, connected applicants); the portal enforces the rest.
+  var POLICY_START="2027-01-01", POLICY_SALARY_PCT=30, CASH_FLOOR=50000, RESERVE_PCT=10, RECONCILE_DAYS=31;
+  function policyOn(day){ return String(day||todayISO())>=POLICY_START; }
+  var ANALYST_ROUTES=["applications","clients","loans","payments","collections"];
+  // The analyst runs the loan book but never sees the business's balances,
+  // and can't change loans or delete anything. The database enforces the
+  // same (supabase/migrations/030_analyst_book.sql).
+  function ownerOnly(what){ if(isOwner()) return true; toast((what||"This")+" is for the owner only.","err"); return false; }
+  function policyRefused(title, why){
+    openModal(title, '<p style="margin:0 0 10px;color:var(--bad)">'+esc(why)+'</p><p style="margin:0;font-size:12.5px;color:var(--muted)">Operations Policy and Procedures 2027 (document 12). See Settings → Operations policy.</p>', "Close", closeModal);
+  }
+  // Clients in the book who match an application (ID or passport, or cellphone).
+  function policyClientsFor(a){
+    var nid=String(a.national_id||"").toUpperCase().replace(/[^A-Z0-9]/g,""), tel=String(a.phone||"").replace(/\D/g,"").slice(-9);
+    return (state.clients||[]).filter(function(c){
+      var cn=String(c.nationalId||"").toUpperCase().replace(/[^A-Z0-9]/g,""), ct=String(c.phone||"").replace(/\D/g,"").slice(-9);
+      return (nid && cn===nid) || (tel.length===9 && ct===tel);
+    });
+  }
+  // Rule 6: repeat and late clients.
+  function policyLateBlock(a){
+    if(!policyOn()) return null;
+    var amt=(a.amount_cents||0)/100, out=[], since=addDays(todayISO(),-183);
+    policyClientsFor(a).forEach(function(c){
+      var m=lateRecords()[c.id]; if(!m||!m.loans.length) return;
+      var nm=c.name||"This client";
+      if(m.overdue) out.push(nm+" has a loan that is overdue now. No new loan until it is paid.");
+      if(m.writtenOff) out.push(nm+" has a written-off loan. No new loan.");
+      m.loans.forEach(function(x){
+        if(x.worst<=30) return;
+        var when=x.settled||x.last||x.r.loan.dueDate;
+        if(when>=since) out.push(nm+" was "+x.worst+" days late on "+(x.r.loan.ref||"a loan")+" ("+fmtDate(when)+"). No new loan until "+fmtDate(addDays(when,183))+".");
+      });
+      var last=m.loans.slice().sort(function(p,q){ return String(q.r.loan.issueDate).localeCompare(String(p.r.loan.issueDate)); })[0];
+      if(last && last.worst>7 && amt>num(last.r.loan.principal)+0.001)
+        out.push("The last loan ("+money(last.r.loan.principal)+") was repaid "+last.worst+" days late, so this one can't be bigger than "+money(last.r.loan.principal)+".");
+    });
+    return out.length ? out.join(" ") : null;
+  }
+  // What the service will check, shown before anyone clicks Approve.
+  function policyApproveBlock(a, files){
+    if(!policyOn()) return null;
+    var why=[], have={};
+    (files||[]).forEach(function(f){ have[f.kind]=true; });
+    ["id","payslip","bank"].forEach(function(k){ if(!have[k]) why.push("The "+({id:"ID or passport",payslip:"payslip",bank:"bank statement"}[k])+" is missing."); });
+    var sv=a.affordability;
+    if(!sv||sv.v!==2) why.push("Save the affordability worksheet first.");
+    else if(num(sv.A6)>0 && (a.total_cents||0) > Math.round(num(sv.A6)*100*POLICY_SALARY_PCT/100)) why.push("The repayment of "+cents(a.total_cents)+" is more than "+POLICY_SALARY_PCT+"% of verified net pay ("+money(num(sv.A6)*POLICY_SALARY_PCT/100)+").");
+    else if(!(num(sv.A6)>0)) why.push("The worksheet has no verified net pay (A6).");
+    var ct=a.connected_to||"";
+    if(ct && ((ct==="owner"&&isOwner()) || ct==="staff:"+me.email)) why.push("You're connected to this applicant, so you can't decide it.");
+    if(isOwner() && !/^staff:/.test(ct) && a.recommendation!=="approve") why.push("The analyst must recommend approving it first (two people on every loan).");
+    var late=policyLateBlock(a); if(late) why.push(late);
+    return why.length ? why.join(" ") : null;
+  }
+  function connectedLabel(to){
+    if(!to) return "";
+    if(to==="owner") return "the owner"; if(to==="member") return "a member"; if(to==="other") return "someone at QuickServe";
+    return String(to).replace(/^staff:/,"");
+  }
   function canApprove(a){ return isOwner() || (me.approvalLimit!=null && a.amount_cents<=me.approvalLimit*100); }
   function cents(n){ return money((n||0)/100); }
   function appMonths(){
@@ -2171,6 +2277,7 @@ body.doc-open{overflow:hidden}
       if(a.status==="approved"||a.status==="converted") acts.unshift('<button class="btn ghost sm" id="aPas">Pre-Agreement Statement</button>');
       if(a.status==="converted") acts.unshift('<button class="btn sm" id="aPaidMsg">Tell client it’s paid</button>');
       acts.unshift('<button class="btn ghost sm" id="aContact">Contact applicant</button>');
+      if(open) acts.push('<button class="btn ghost sm" id="aConnected">'+(a.connected_to?"Connected…":"Mark connected")+'</button>');
       var pendingWa = a.contact_pending ? waLink(a.phone, waText(a, a.contact_pending, a.applicant_message)) : null;
 
       function L(k,v){ return '<div class="lrow"><span class="lk">'+esc(k)+'</span><span class="lv" style="font-family:var(--sans);font-size:13.5px;text-align:right;white-space:normal">'+v+'</span></div>'; }
@@ -2183,6 +2290,11 @@ body.doc-open{overflow:hidden}
         +(a.above_standard?'<span class="pill waiting">Over N$ 10 000</span>':'')+'</h2>'
         +'<div style="color:var(--muted);font-size:13px;margin-top:4px"><span class="mono">'+esc(a.id)+'</span> · received '+esc(fmtDate((a.submitted_at||"").slice(0,10)))+(a.ledger_loan_ref?' · loan <span class="mono">'+esc(a.ledger_loan_ref)+'</span>':'')+'</div></div>'
         +'<div style="display:flex;flex-wrap:wrap;gap:8px">'+acts.join("")+'</div></div>';
+      var pol=open?policyApproveBlock(a, files):null;
+      if(pol) h+='<div class="policybox warn"><b>Not ready to approve under the 2027 rules.</b> '+esc(pol)+'</div>';
+      if(a.connected_declared||a.connected_to) h+='<div class="policybox'+(a.connected_to?' bad':'')+'"><b>Connected applicant.</b> '
+        +(a.connected_declared?'The applicant says they know: “'+esc(a.connected_declared)+'”. ':'')
+        +(a.connected_to?'Marked connected to <b>'+esc(connectedLabel(a.connected_to))+'</b> ('+esc(a.connected_relationship||"")+') by '+esc(a.connected_by||"")+'. Same rules as everyone; the connected person can’t approve it.':'Check who it is and mark it.')+'</div>';
       if(a.recommendation && open) h+='<div class="card" style="margin-bottom:16px;border-color:'+(a.recommendation==="approve"?"var(--good)":"var(--bad)")+'"><div class="ledger" style="padding:12px 18px"><b>'+esc(a.recommended_by||"Analyst")+' recommends '+esc(a.recommendation==="approve"?"approving":"declining")+'.</b> '+esc(a.recommendation_note||"")+'</div></div>';
       if(pendingWa) h+='<div class="card" style="margin-bottom:16px;border:2px solid var(--warn);background:var(--warn-soft)"><div style="padding:12px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between">'
         +'<span><b>The applicant hasn’t been told yet.</b> '+esc({info_requested:"Send them the request on WhatsApp so they know to upload.",approved:"Let them know it’s approved.",declined:"Let them know, with the reason."}[a.contact_pending]||"")+'</span>'
@@ -2210,7 +2322,7 @@ body.doc-open{overflow:hidden}
         +'<div style="padding:10px 18px;display:flex;flex-wrap:wrap;gap:6px" id="appDocTabs">'+files.map(function(f,i){ return '<button class="btn ghost sm" data-doc="'+i+'">'+esc({id:"ID / passport",payslip:"Payslip",bank:"Bank statement",other:"Other"}[f.kind]||f.kind)+(f.uploaded_by==="applicant"&&events.some(function(e){ return e.type==="document_added"&&e.detail&&e.detail.fileId===f.id; })?" (added later)":"")+'</button>'; }).join("")+'</div>'
         +'<div id="appDocView" style="padding:0 18px 18px"><div class="empty">Choose a document above.</div></div></div>';
       h+='<div class="card" style="margin-top:16px"><div class="ch"><h3>Activity</h3></div><div class="ledger">'
-        +events.map(function(e){ var d=e.detail||{}, what={whatsapp_sent:"Confirmed the applicant was told on WhatsApp",statement_issued:"Sent the Pre-Agreement Statement"+(d.total?" ("+d.total+")":""),statement_viewed:"Applicant opened the Pre-Agreement Statement",statement_accepted:"Applicant accepted the Pre-Agreement Statement",bank_details_saved:"Saved payment details ("+(d.bank||"")+" …"+(d.last4||"")+")",agreement_issued:"Sent the loan agreement"+(d.total?" ("+d.total+")":""),agreement_viewed:"Applicant opened the loan agreement",agreement_signed:"Applicant signed the loan agreement",contacted:(d.channel==="call"?"Called the applicant":"Messaged the applicant on WhatsApp")+(d.message?": “"+d.message+"”":""),opened:"Opened the application",document_viewed:"Viewed a document ("+({id:"ID / passport",payslip:"payslip",bank:"bank statement",other:"other"}[d.kind]||d.kind||"")+")",draft_created:"Started the application",submitted:"Handed in",document_added:"Added a document",affordability_saved:"Saved the affordability worksheet",recommended:"Recommended "+(d.recommendation||"")+(d.note?": "+d.note:"")}[e.type] || (e.type==="status" ? (APP_STATUS[d.to]||d.to)+(d.applicantMessage?": “"+d.applicantMessage+"”":"")+(d.loanRef?" · "+d.loanRef:"") : e.type);
+        +events.map(function(e){ var d=e.detail||{}, what={whatsapp_sent:"Confirmed the applicant was told on WhatsApp",statement_issued:"Sent the Pre-Agreement Statement"+(d.total?" ("+d.total+")":""),statement_viewed:"Applicant opened the Pre-Agreement Statement",statement_accepted:"Applicant accepted the Pre-Agreement Statement",bank_details_saved:"Saved payment details ("+(d.bank||"")+" …"+(d.last4||"")+")",agreement_issued:"Sent the loan agreement"+(d.total?" ("+d.total+")":""),agreement_viewed:"Applicant opened the loan agreement",agreement_signed:"Applicant signed the loan agreement",contacted:(d.channel==="call"?"Called the applicant":"Messaged the applicant on WhatsApp")+(d.message?": “"+d.message+"”":""),opened:"Opened the application",document_viewed:"Viewed a document ("+({id:"ID / passport",payslip:"payslip",bank:"bank statement",other:"other"}[d.kind]||d.kind||"")+")",draft_created:"Started the application",submitted:"Handed in",document_added:"Added a document",affordability_saved:"Saved the affordability worksheet",connected:"Marked connected to "+connectedLabel(d.connectedTo)+(d.relationship?" ("+d.relationship+")":""),recommended:"Recommended "+(d.recommendation||"")+(d.note?": "+d.note:"")}[e.type] || (e.type==="status" ? (APP_STATUS[d.to]||d.to)+(d.applicantMessage?": “"+d.applicantMessage+"”":"")+(d.loanRef?" · "+d.loanRef:"") : e.type);
           return '<div class="lrow"><span class="lk">'+esc(what)+'<small>'+esc(String(e.actor||"").replace(/^staff:/,""))+'</small></span><span class="lv" style="font-size:12px">'+esc(new Date(e.at).toLocaleString("en-GB",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}))+'</span></div>'; }).join("")
         +'</div></div>';
       c.innerHTML=h;
@@ -2301,7 +2413,7 @@ body.doc-open{overflow:hidden}
         $("f_reason").addEventListener("change",function(){ var r=DECLINE_REASONS[Number(this.value)]; $("f_msg").value=declineText(r[1]); if(!r[1]){ $("f_msg").value="Thank you for applying to QuickServe. We can’t approve this loan because "; $("f_msg").focus(); } });
       };
       if($("aApprove")) $("aApprove").onclick=function(){
-        var blockMsg=asmApproveBlock(a);
+        var blockMsg=asmApproveBlock(a)||policyApproveBlock(a, files);
         if(blockMsg){ openModal("Can't approve "+a.id, '<p style="margin:0 0 10px;color:var(--bad)">'+esc(blockMsg)+'</p><p style="margin:0;font-size:12.5px;color:var(--muted)">Correct the assessment if a figure is wrong and save it again, or decline the application.</p>', "Close", closeModal); return; }
         var leftOk=(a.affordability&&a.affordability.leftOver!=null)?a.affordability.leftOver:0;
         openModal("Approve "+a.id,
@@ -2326,6 +2438,21 @@ body.doc-open{overflow:hidden}
         openModal("Reopen "+a.id,'<p style="margin:0">Put this application back into review?</p><div class="formerr" id="f_err"></div>',"Reopen",function(){ setStatus({ status:"in_review" }, "Back in review."); });
       };
       if($("aPaid")) $("aPaid").onclick=function(){ openPaidOut(a); };
+      if($("aConnected")) $("aConnected").onclick=function(){
+        var cur=a.connected_to||"", staffMail=/^staff:/.test(cur)?cur.slice(6):"";
+        openModal("Connected applicant",
+          '<p style="margin:0 0 10px;font-size:13px">Family, friends, members and staff get the same rules as everyone. Marking it stops the connected person from approving it or recommending it.</p>'
+          +'<div class="field"><label>Connected to</label><select id="f_cto"><option value="owner"'+(cur==="owner"?" selected":"")+'>The owner</option><option value="member"'+(cur==="member"?" selected":"")+'>A member</option><option value="staff"'+(staffMail?" selected":"")+'>A staff member (give their login email)</option><option value="other"'+(cur==="other"?" selected":"")+'>Someone else at QuickServe</option></select></div>'
+          +'<div class="field" id="f_cstaffw"'+(staffMail?'':' style="display:none"')+'><label>Staff member’s login email</label><input id="f_cstaff" type="email" value="'+esc(staffMail)+'"></div>'
+          +'<div class="field"><label>How they’re connected</label><input id="f_crel" value="'+esc(a.connected_relationship||"")+'" placeholder="e.g. cousin, friend, neighbour"></div><div class="formerr" id="f_err"></div>',
+          "Save", function(){
+            var to=fval("f_cto"); if(to==="staff") to="staff:"+fval("f_cstaff").trim().toLowerCase();
+            var btn=$("modalSave"); btn.disabled=true;
+            appApi("PUT","/v2/admin/applications/"+a.id+"/connected",{ connectedTo:to, relationship:fval("f_crel").trim() }).then(function(r){
+              btn.disabled=false; if(!r._ok){ ferr(r.error||"Couldn't save."); return; } closeModal(); toast("Marked as connected."); render(); });
+          });
+        $("f_cto").addEventListener("change",function(){ $("f_cstaffw").style.display=this.value==="staff"?"":"none"; });
+      };
     });
   }
 
@@ -2391,6 +2518,7 @@ body.doc-open{overflow:hidden}
         }
         newLoan={ id:uid("loan"), createdAt:new Date().toISOString(), status:"active", clientId:clientId, principal:pr, interestRate:rate, serviceFee:fee,
           issueDate:issue, dueDate:due, purpose:cleanText(fval("f_purpose")), accountId:fval("f_lacct"), applicationRef:a.id };
+        if(a.connected_to) newLoan.connected=a.connected_to;
         data.loans.push(newLoan);
         assignMissingRefs(data);
       });
@@ -2425,7 +2553,7 @@ body.doc-open{overflow:hidden}
     }
     return { whatsapp_sent:"Confirmed the applicant was told on WhatsApp", statement_issued:"Sent the Pre-Agreement Statement", statement_viewed:"Opened the Pre-Agreement Statement", statement_accepted:"Accepted the Pre-Agreement Statement", bank_details_saved:"Saved payment details", agreement_issued:"Sent the loan agreement", agreement_viewed:"Opened the loan agreement", agreement_signed:"Signed the loan agreement", contacted:(d.channel==="call"?"Called the applicant":"Messaged the applicant on WhatsApp"), submitted:"Handed in", draft_created:"Started an application", document_added:"Sent a requested document ("+(d.kind||"")+")",
       opened:"Opened the application", document_viewed:"Viewed a document ("+({id:"ID / passport",payslip:"payslip",bank:"bank statement",other:"other"}[d.kind]||d.kind||"")+")",
-      affordability_saved:"Saved the affordability worksheet", recommended:"Recommended "+(d.recommendation||"") }[e.type] || e.type;
+      affordability_saved:"Saved the affordability worksheet",connected:"Marked connected to "+connectedLabel(d.connectedTo)+(d.relationship?" ("+d.relationship+")":""), recommended:"Recommended "+(d.recommendation||"") }[e.type] || e.type;
   }
   function auditDetail(e){
     var d=e.detail||{}, out=[];
@@ -2525,6 +2653,28 @@ body.doc-open{overflow:hidden}
   }
 
   // ---- reports ----
+  // Rule 12: the owner's one-page month.
+  function monthlyOwnerReport(){
+    var mk=ui.repMonth||monthKey(todayISO()), first=mk+"-01", last=addDays(addMonths(mk,1)+"-01",-1);
+    function inM(d){ return d && String(d)>=first && String(d)<=last; }
+    var made=rows.filter(function(r){ return inM(r.loan.issueDate); }), pays=(state.payments||[]).filter(function(p){ return inM(p.date); });
+    var open=rows.filter(function(r){ return r.status==="active"||r.status==="overdue"; }), over=open.filter(function(r){ return r.status==="overdue"; });
+    var arr=open.filter(function(r){ return activeArrangement(r.loan); }), conn=made.filter(function(r){ return r.loan.connected; });
+    var unchecked=(state.payments||[]).filter(function(p){ return p.recordedBy && !p.reconciledAt; });
+    var rec=(state.settings||{}).lastReconciled;
+    var months=[]; for(var i=0;i<12;i++) months.push(addMonths(monthKey(todayISO()),-i));
+    return '<div class="panel"><div class="ph"><h3>Monthly owner report</h3><span style="flex:1"></span><select id="repMonth" class="no-print">'+months.map(function(m){ return '<option value="'+m+'"'+(m===mk?' selected':'')+'>'+fmtMonth(m)+'</option>'; }).join("")+'</select></div>'
+      + '<div class="ledger" style="padding:8px 18px 14px">'
+      + lrow("Loans paid out", made.length+" · "+money(made.reduce(function(s,r){ return s+num(r.loan.principal); },0)))
+      + lrow("Repayments received", pays.length+" · "+money(pays.reduce(function(s,p){ return s+num(p.amount); },0)))
+      + lrow("Overdue now", over.length+" · "+money(over.reduce(function(s,r){ return s+r.outstanding; },0)))
+      + lrow("On payment arrangements", arr.length+" · "+money(arr.reduce(function(s,r){ return s+r.outstanding; },0)))
+      + lrow("Connected loans paid out", conn.length ? conn.map(function(r){ return esc((r.loan.ref||"")+" "+clientName(r.loan.clientId)+" ("+connectedLabel(r.loan.connected)+")"); }).join("; ") : "None")
+      + lrow("Repayments not checked against the bank", unchecked.length ? unchecked.length+" · "+money(unchecked.reduce(function(s,p){ return s+num(p.amount); },0)) : "None")
+      + lrow("Last bank reconciliation", rec&&rec.date ? fmtDate(rec.date)+(Math.abs(num(rec.difference))>0.004?" · difference "+money(rec.difference):" · balanced") : "Not done in the portal yet")
+      + lrow("Applications refused by the policy", "See Application audit (decisions)")
+      + '</div></div><div style="height:16px"></div>';
+  }
   function renderReports(c){
     var mo=monthly(), conc=concentration(), t=totals();
     setSub("Generated "+fmtLong(todayISO()));
@@ -2546,6 +2696,7 @@ body.doc-open{overflow:hidden}
     }).join("");
 
     var h=printHead("Portfolio report", "Generated "+fmtLong(todayISO()));
+    h+=monthlyOwnerReport();
     h+='<div class="panel"><div class="ph"><h3>Monthly cashflow</h3><span class="n">'+mo.length+' month'+(mo.length===1?'':'s')+'</span></div>'
       + '<div class="table-scroll"><table><thead><tr><th>Month</th><th class="r">New</th><th class="r">Advanced</th><th class="r">Collected</th><th class="r">Net flow</th></tr></thead><tbody>'
       + (moBody||'<tr><td colspan="5" class="empty">No activity yet.</td></tr>')
@@ -2567,6 +2718,7 @@ body.doc-open{overflow:hidden}
     c.innerHTML=h+printFoot();
     wireRows(c,"client",openClient);
     wireScoreHelp(c);
+    if($("repMonth")) $("repMonth").addEventListener("change",function(){ ui.repMonth=this.value; render(); });
   }
 
   // ---- settings ----
@@ -2577,6 +2729,21 @@ body.doc-open{overflow:hidden}
     var connOwner=ownerToken()?'<span class="conn on"><span class="led"></span>Connected</span>':'<span class="conn off"><span class="led"></span>Not connected</span>';
     var updated = state.updatedAt ? fmtLong(String(state.updatedAt).slice(0,10)) : "—";
     c.innerHTML='<div class="setgrid">'
+      + '<div class="card"><div class="ch"><h3>Operations policy</h3><span class="asat">'+(policyOn()?"In force":"From "+esc(fmtLong(POLICY_START)))+'</span></div><div class="ledger" style="padding:8px 18px 14px;font-size:13px">'
+        + '<ol style="margin:0;padding-left:18px;line-height:1.55">'
+        + '<li>The credit analyst runs the business day to day and does all client contact. The owner approves big loans, releases every payout, reconciles the bank and reads the monthly report.</li>'
+        + '<li>Every loan comes through the online application. No loans entered by hand.</li>'
+        + '<li>No decision without the ID, a payslip, a 3-month bank statement and the saved affordability worksheet.</li>'
+        + '<li>The repayment can’t be more than '+POLICY_SALARY_PCT+'% of verified net pay.</li>'
+        + '<li>Two people on every loan: the analyst approves within their limit or recommends; the owner approves above it and pays out.</li>'
+        + '<li>No new loan while one is overdue; after more than 7 days late, no bigger loan; after more than 30 days late, nothing for 6 months.</li>'
+        + '<li>Connected people get the same rules; the connected person can’t approve or recommend.</li>'
+        + '<li>Applications are handled in order. No “pay first, papers later”.</li>'
+        + '<li>No rollovers. Late loans go to a payment arrangement (one per loan) or collections.</li>'
+        + '<li>Collections: reminder the day before, WhatsApp the day after, letter of demand at 7 days, arrangement or hand over at 14, write-off review at 90.</li>'
+        + '<li>Keep '+money(CASH_FLOOR)+' in the bank. Dividends only from collected profit less a '+RESERVE_PCT+'% reserve of the book. Reconcile the bank monthly.</li>'
+        + '<li>The owner gets a monthly report (Reports).</li></ol>'
+        + '<p style="margin:10px 0 0;color:var(--muted);font-size:12px">Full text: document 12, Operations Policy and Procedures 2027.</p></div></div>'
       + '<div class="card"><div class="ch"><h3>Company details</h3><button class="btn ghost sm" id="coEdit">Edit</button></div><div class="ledger">'
         + COMPANY_FIELDS.map(function(f){ var v=co[f[0]]; return f[0]==="namfisa"&&!v ? '<div class="lrow"><span class="lk">'+esc(f[1])+'</span><span class="lv" style="font-family:var(--sans);font-size:13px;color:var(--warn)">Not added yet</span></div>' : frowS(f[1], v||"—"); }).join("")
         + '<div class="lrow"><span class="lk" style="color:var(--faint);font-size:11.5px">Used on the console header and on every printout.</span></div>'
@@ -2687,9 +2854,9 @@ body.doc-open{overflow:hidden}
     var idv = phone.replace(/[^\d+]/g,"");
     var h='<div class="drawer-actions">'
       + '<button class="btn sm" id="dcEdit">Edit</button>'
-      + '<button class="btn ghost sm" id="dcNewLoan">New loan</button>'
+      + '<button class="btn ghost sm oo" id="dcNewLoan">New loan</button>'
       + (ag.loans.length?'<button class="btn ghost sm" id="dcPaidUp">Paid-up letter</button>':'')
-      + '<button class="btn ghost sm danger" id="dcDelete">Delete</button>'
+      + '<button class="btn ghost sm danger oo" id="dcDelete">Delete</button>'
       + '</div>'
       + '<div class="dsect">Credit score</div>' + scoreBlock(clientScore(id))
       + lateSection(id)
@@ -2697,7 +2864,7 @@ body.doc-open{overflow:hidden}
       + frow("Total borrowed", money(ag.borrowed), "num")
       + frow("Total repaid", money(ag.repaid), "num")
       + frow("Outstanding", money(ag.outstanding), "num")
-      + frow("Revenue earned", money(ag.revenue), "num")
+      + (isOwner()?frow("Revenue earned", money(ag.revenue), "num"):"")
       + frow("Open loans", String(ag.openCount), "num");
     h+='<div class="dsect">Contact &amp; KYC</div>'
       + frow("Phone", phone?'<a class="calllink" href="tel:'+esc(idv)+'">'+esc(phone)+'</a>':'—')
@@ -2743,17 +2910,17 @@ body.doc-open{overflow:hidden}
     var paidMsg=isOpen && cl ? waPaidLink(cl, r) : "";
     var h='<div class="drawer-actions">'
       + (isOpen?'<button class="btn sm" id="dlPay">Record payment</button>':'')
-      + (isOpen||r.status==="written-off"?'<button class="btn ghost sm" id="dlRoll">Roll over</button>':'')
+      + ((isOpen||r.status==="written-off")&&!policyOn()?'<button class="btn ghost sm oo" id="dlRoll">Roll over</button>':'')
       + (paidMsg?'<a class="btn ghost sm" id="dlPaidMsg" href="'+esc(paidMsg)+'" target="_blank" rel="noopener">Tell client it’s paid</a>':'')
       + (remind?'<a class="btn ghost sm" id="dlRemind" href="'+esc(remind)+'" target="_blank" rel="noopener">WhatsApp reminder</a>':'')
       + (isOpen?'<button class="btn ghost sm" id="dlContact">Log contact</button>':'')
       + (r.status==="overdue"?'<button class="btn ghost sm" id="dlDemand">Letter of demand</button><button class="btn ghost sm" id="dlArrange">Payment arrangement</button>':'')
       + '<button class="btn ghost sm" id="dlAgree">Loan agreement</button>'
       + '<button class="btn '+(r.status==="paid"?'':'ghost ')+'sm" id="dlPaidUp">Paid-up letter</button>'
-      + '<button class="btn ghost sm" id="dlEdit">Edit</button>'
-      + (isOpen?'<button class="btn ghost sm" id="dlWriteOff">Write off</button>':'')
-      + (r.status==="written-off"?'<button class="btn ghost sm" id="dlReopen">Reopen</button>':'')
-      + '<button class="btn ghost sm danger" id="dlDelete">Delete</button>'
+      + '<button class="btn ghost sm oo" id="dlEdit">Edit</button>'
+      + (isOpen?'<button class="btn ghost sm oo" id="dlWriteOff">Write off</button>':'')
+      + (r.status==="written-off"?'<button class="btn ghost sm oo" id="dlReopen">Reopen</button>':'')
+      + '<button class="btn ghost sm danger oo" id="dlDelete">Delete</button>'
       + '</div>'
       + '<div id="dlLetters" style="font-size:12.5px;color:var(--muted);margin:-4px 0 8px"></div>'
       + '<div class="dsect">Terms</div>'
@@ -2764,7 +2931,8 @@ body.doc-open{overflow:hidden}
       + frow("Interest + fees", money(r.rev), "num")
       + frow("Total repayable", money(r.totalDue), "num")
       + frow("Purpose", esc(l.purpose||"—"))
-      + (multiAccounts() ? frow("Paid out from", esc(accountNameById(acctOf(l)))) : "");
+      + (l.connected ? frow("Connected", '<span class="pill waiting">Connected to '+esc(connectedLabel(l.connected))+'</span>') : "")
+      + (multiAccounts()&&isOwner() ? frow("Paid out from", esc(accountNameById(acctOf(l)))) : "");
     h+='<div class="dsect">Schedule</div>'
       + frow("Issued", fmtDate(l.issueDate), "num")
       + frow("Due", fmtDate(l.dueDate), "num")
@@ -2774,7 +2942,7 @@ body.doc-open{overflow:hidden}
     h+='<div class="dsect">Position</div>'
       + frow("Paid to date", money(r.paid), "num")
       + frow("Outstanding", money(r.outstanding), "num")
-      + frow("Revenue earned", money(r.revenueCollected), "num")
+      + (isOwner()?frow("Revenue earned", money(r.revenueCollected), "num"):"")
       + (r.status==="paid" ? frow("Settled on", fmtDate(loanSettledOn(r)), "num") : "")
       + (l.paidUpRef ? frow("Paid-up letter", esc(l.paidUpRef)+(l.paidUpIssuedAt?' · first issued '+fmtDate(l.paidUpIssuedAt):''), "num") : "");
     var cols=loanCollections(l).slice().sort(function(a,b){ return String(b.date).localeCompare(String(a.date))||String(b.createdAt||"").localeCompare(String(a.createdAt||"")); });
@@ -2782,7 +2950,7 @@ body.doc-open{overflow:hidden}
       var ps=promiseStatus(r);
       h+='<div class="dsect">Collections ('+cols.length+')</div>'
         + (ps?frow("Latest promise", promiseCell(ps)):"")
-        + (cols.length ? cols.map(function(e){ return '<div style="padding:8px 0;border-bottom:1px solid var(--line-2);font-size:12.5px"><div style="display:flex;gap:8px;align-items:baseline"><b class="num">'+fmtDate(e.date)+'</b><span>'+esc(e.method||"")+'</span><span style="flex:1"></span><span style="color:var(--muted);font-size:11.5px">'+esc(e.by||"")+'</span><button class="pdel" data-cdel2="'+esc(e.id)+'" title="Delete note">×</button></div>'
+        + (cols.length ? cols.map(function(e){ return '<div style="padding:8px 0;border-bottom:1px solid var(--line-2);font-size:12.5px"><div style="display:flex;gap:8px;align-items:baseline"><b class="num">'+fmtDate(e.date)+'</b><span>'+esc(e.method||"")+'</span><span style="flex:1"></span><span style="color:var(--muted);font-size:11.5px">'+esc(e.by||"")+'</span><button class="pdel oo" data-cdel2="'+esc(e.id)+'" title="Delete note">×</button></div>'
             + (e.note?'<div style="margin-top:2px">'+esc(e.note)+'</div>':'')
             + (e.promiseDate?'<div style="margin-top:2px;color:var(--steel)">Promised '+money(e.promiseAmount)+' by '+fmtDate(e.promiseDate)+'</div>':'')+'</div>'; }).join("")
           : '<p style="font-size:12.5px;color:var(--muted)">No contact logged yet.</p>');
@@ -2800,7 +2968,7 @@ body.doc-open{overflow:hidden}
     h+='<div class="dsect">Payments ('+pays.length+')</div>';
     if(pays.length){
       h+='<table class="dtable"><thead><tr><th>Date</th><th>Method</th><th class="r">Amount</th></tr></thead><tbody>'
-        + pays.map(function(p){ var pl=paymentLateDays(l,p.date); return '<tr><td class="num">'+fmtDate(p.date)+(pl?'<div>'+lateTag(pl)+'</div>':'')+'</td><td>'+esc(p.method||"—")+'</td><td class="r num">'+money(p.amount)+'<button class="pdel" data-pdel="'+esc(p.id)+'" title="Delete payment">×</button></td></tr>'; }).join("")
+        + pays.map(function(p){ var pl=paymentLateDays(l,p.date); return '<tr><td class="num">'+fmtDate(p.date)+(pl?'<div>'+lateTag(pl)+'</div>':'')+'</td><td>'+esc(p.method||"—")+(p.recordedBy&&!p.reconciledAt?'<div style="font-size:11px;color:var(--warn)">not checked yet</div>':'')+'</td><td class="r num">'+money(p.amount)+'<button class="pdel oo" data-pdel="'+esc(p.id)+'" title="Delete payment">×</button></td></tr>'; }).join("")
         + '</tbody></table>';
     } else h+='<p style="font-size:12.5px;color:var(--muted)">No payments recorded against this loan.</p>';
     var audBox="aud_l_"+Date.now();
@@ -2828,6 +2996,8 @@ body.doc-open{overflow:hidden}
 
   // ---- rollovers, write-offs, reminders (same rules as the phone app) ----
   function openRolloverForm(loanId){
+    if(!ownerOnly("Rolling over a loan")) return;
+    if(policyOn()){ policyRefused("No rollovers", "From "+fmtLong(POLICY_START)+" loans aren't rolled over. A late loan goes to a payment arrangement (one per loan) or to collections (rule 9)."); return; }
     var r=rows.find(function(x){return x.loan.id===loanId;}); if(!r) return;
     if(r.outstanding<=0){ toast("This loan is already settled.","err"); return; }
     closeDrawer();
@@ -2854,6 +3024,7 @@ body.doc-open{overflow:hidden}
     });
   }
   function setLoanStatus(loanId, status){
+    if(!ownerOnly("Writing off or reopening a loan")) return;
     if(status==="written-off" && !confirm("Mark this loan as written off? You can reopen it later.")) return;
     runDelete(function(data){ var x=data.loans.find(function(y){return y.id===loanId;}); if(!x) return; x.status=status;
       if(status==="written-off") x.writtenOffAt=todayISO(); else { x.reopenedAt=todayISO(); delete x.writtenOffAt; } }, status==="written-off"?"Loan written off.":"Loan reopened.");
@@ -2980,9 +3151,22 @@ body.doc-open{overflow:hidden}
     });
   }
   function deleteContact(loanId, contactId){
+    if(!ownerOnly("Deleting a contact note")) return;
     if(!confirm("Delete this contact note?")) return;
     runDelete(function(data){ var x=data.loans.find(function(y){ return y.id===loanId; }); if(x&&Array.isArray(x.collections)) x.collections=x.collections.filter(function(e){ return e.id!==contactId; }); }, "Note deleted.");
   }
+  // Rule 10: the collections timeline. What to do next on each loan.
+  function nextStep(r, lc){
+    if(activeArrangement(r.loan)){ var as=arrangementStatus(r); return as&&as.state==="broken" ? {t:"Arrangement broken: hand over",c:"now"} : {t:"On an arrangement",c:"ok"}; }
+    var du=daysUntil(r.loan.dueDate), dl=daysLate(r), last=lc?lc.date:"";
+    var lettered=loanCollections(r.loan).some(function(e){ return /letter of demand/i.test(String(e.method||"")+" "+String(e.note||"")); });
+    if(r.status!=="overdue") return du<=1 ? {t:du<=0?"Due today":"Reminder today",c:"soon"} : {t:"Reminder on "+fmtDate(addDays(r.loan.dueDate,-1)),c:"ok"};
+    if(dl>=90) return {t:"Write-off review",c:"now"};
+    if(dl>=14) return {t:"Arrangement or hand over",c:"now"};
+    if(dl>=7) return lettered ? {t:"Arrangement at day 14",c:"soon"} : {t:"Send letter of demand",c:"now"};
+    return last>=r.loan.dueDate ? {t:"Letter of demand at day 7",c:"soon"} : {t:"WhatsApp today",c:"now"};
+  }
+  function nextStepCell(r, lc){ var n=nextStep(r, lc); return '<span class="nextstep '+n.c+'">'+esc(n.t)+'</span>'; }
   function renderCollections(c){
     var ag=ageing(), f=ui.colFilter||"overdue";
     var open=rows.filter(function(r){ return r.status==="active"||r.status==="overdue"; });
@@ -2994,28 +3178,29 @@ body.doc-open{overflow:hidden}
       return true;
     }).sort(function(a,b){ return daysLate(b)-daysLate(a) || String(a.loan.dueDate).localeCompare(String(b.loan.dueDate)); });
     var pc=promiseCounts();
-    setSub(ag.count+" open loans · "+money(ag.outstanding)+" receivable");
-    var h='<div class="panel"><div class="ph"><h3>Arrears ageing</h3><span class="n">provision on principal still out</span><span style="flex:1"></span><button class="btn ghost sm" id="prEdit">Provision rates</button></div>'
+    setSub(ag.count+" open loans"+(isOwner()?" · "+money(ag.outstanding)+" receivable":""));
+    var h='<div class="panel oo"><div class="ph"><h3>Arrears ageing</h3><span class="n">provision on principal still out</span><span style="flex:1"></span><button class="btn ghost sm" id="prEdit">Provision rates</button></div>'
       +'<div class="table-scroll"><table><thead><tr><th>How late</th><th class="r">Loans</th><th class="r">Owed (incl. interest)</th><th class="r">Principal out</th><th class="r">Provision %</th><th class="r">Provision</th></tr></thead><tbody>'
       + ag.buckets.map(function(b){ return '<tr><td>'+esc(b.label)+'</td><td class="r num">'+b.count+'</td><td class="r num">'+money(b.outstanding)+'</td><td class="r num">'+money(b.principal)+'</td><td class="r num">'+b.rate+'%</td><td class="r num">'+money(b.provision)+'</td></tr>'; }).join("")
       + '<tr style="font-weight:600;background:var(--surface-2)"><td>Total</td><td class="r num">'+ag.count+'</td><td class="r num">'+money(ag.outstanding)+'</td><td class="r num">'+money(ag.principal)+'</td><td></td><td class="r num">'+money(ag.provision)+'</td></tr>'
       + '</tbody></table></div></div>';
     var segs=[["overdue","Overdue",open.filter(function(r){return r.status==="overdue";}).length],["soon","Due in 7 days",open.filter(function(r){return r.status==="active"&&daysUntil(r.loan.dueDate)<=7;}).length],["promises","Promises",pc.today+pc.broken+pc.upcoming],["arrangements","Arrangements",open.filter(function(r){ return activeArrangement(r.loan); }).length],["all","All open",open.length]];
     h+='<div class="toolbar" style="margin-top:16px"><div class="seg">'+segs.map(function(sg){ return '<button data-cf="'+sg[0]+'" class="'+(f===sg[0]?"on":"")+'">'+sg[1]+' <span class="num" style="opacity:.75">'+sg[2]+'</span></button>'; }).join("")+'</div></div>';
-    h+='<div class="panel"><div class="table-scroll"><table><thead><tr><th>Borrower</th><th class="r">Owed</th><th>Due</th><th>Last contact</th><th>Promise</th><th class="r">Actions</th></tr></thead><tbody>'
+    h+='<div class="panel"><div class="table-scroll"><table><thead><tr><th>Borrower</th><th class="r">Owed</th><th>Due</th><th>Next step</th><th>Last contact</th><th>Promise</th><th class="r">Actions</th></tr></thead><tbody>'
       + (list.map(function(r){
           var cl=client(r.loan.clientId), lc=lastContact(r), p=promiseStatus(r), dl=daysLate(r), du=daysUntil(r.loan.dueDate);
           var wa=cl?waReminderLink(cl,r):"";
           return '<tr class="rowlink" data-cloan="'+esc(r.loan.id)+'"><td class="who-cell"><b>'+esc(clientName(r.loan.clientId))+'</b><span>'+esc((cl&&cl.phone)||"no phone")+'</span></td>'
             +'<td class="r num">'+money(r.outstanding)+'</td>'
             +'<td class="num">'+fmtDate(r.loan.dueDate)+'<div style="font-size:11.5px;color:'+(dl>0?"var(--bad)":"var(--muted)")+'">'+(dl>0?dl+" day"+(dl===1?"":"s")+" late":(du===0?"due today":"in "+du+" day"+(du===1?"":"s")))+'</div></td>'
+            +'<td>'+nextStepCell(r, lc)+'</td>'
             +'<td>'+(lc?fmtDate(lc.date)+' · '+esc(lc.method)+(lc.note?'<div style="font-size:11.5px;color:var(--muted);max-width:260px">'+esc(lc.note)+'</div>':''):'<span style="color:var(--muted)">Never</span>')+'</td>'
             +'<td>'+(arrangementStatus(r)?arrangementCell(arrangementStatus(r)):promiseCell(p))+'</td>'
             +'<td class="r" style="white-space:nowrap"><button class="btn ghost sm" data-clog="'+esc(r.loan.id)+'">Log contact</button> '+(r.status==="overdue"?'<button class="btn ghost sm" data-cdemand="'+esc(r.loan.id)+'">Letter of demand</button> <button class="btn ghost sm" data-carr="'+esc(r.loan.id)+'">Arrangement</button> ':'')+(wa?'<a class="btn ghost sm" href="'+esc(wa)+'" target="_blank" rel="noopener" data-stop="1">WhatsApp</a> ':'')+'<button class="btn sm" data-cpay="'+esc(r.loan.id)+'">Payment</button></td></tr>';
-        }).join("") || '<tr><td colspan="6" class="empty">Nothing here — no loans in this list.</td></tr>')
+        }).join("") || '<tr><td colspan="7" class="empty">Nothing here — no loans in this list.</td></tr>')
       + '</tbody></table></div></div>';
     c.innerHTML=h;
-    $("prEdit").addEventListener("click",openProvisionForm);
+    if($("prEdit")) $("prEdit").addEventListener("click",openProvisionForm);
     Array.prototype.forEach.call(c.querySelectorAll("[data-cf]"),function(b){ b.addEventListener("click",function(){ ui.colFilter=b.dataset.cf; render(); }); });
     wireRows(c,"cloan",openLoan);
     Array.prototype.forEach.call(c.querySelectorAll("[data-clog]"),function(b){ b.addEventListener("click",function(ev){ ev.stopPropagation(); openContactForm(b.getAttribute("data-clog")); }); });
@@ -3634,6 +3819,7 @@ body.doc-open{overflow:hidden}
     });
   }
   function openClientForm(cl){
+    if(!cl && !ownerOnly("Adding a client by hand")) return;
     closeDrawer();
     var e=cl||{};
     var body=''
@@ -3642,6 +3828,7 @@ body.doc-open{overflow:hidden}
       +'<div class="field row"><div><label>Employer</label><input id="f_emp" value="'+esc(e.employer||"")+'" placeholder="Optional"></div><div><label>Next of kin</label><input id="f_kin" value="'+esc(e.nextOfKin||"")+'" placeholder="Optional"></div></div>'
       +'<div class="field"><label>Address</label><input id="f_addr" value="'+esc(e.address||"")+'" placeholder="Optional"></div>'
       +'<div class="field"><label>Notes</label><textarea id="f_notes" placeholder="Anything worth remembering">'+esc(e.notes||"")+'</textarea></div>'
+      +(isAnalyst()?'<p style="font-size:12.5px;color:var(--muted);margin:0">You can update contact details. Only the owner can change a name or ID number.</p>':'')
       +'<div class="formerr" id="f_err"></div>';
     openModal(cl?"Edit client":"New client", body, cl?"Save changes":"Add client", function(){
       var name=cleanText(fval("f_name")), phone=cleanText(fval("f_phone")), nid=cleanText(fval("f_id"));
@@ -3649,9 +3836,11 @@ body.doc-open{overflow:hidden}
       if(phone.replace(/\D/g,"").length<8){ ferr("Enter a valid phone number — it's required for a compliant loan."); return; }
       if(nid.replace(/\s/g,"").length<6){ ferr("Enter the client's ID or passport number — it's required."); return; }
       var rec={ name:name, phone:phone, nationalId:nid, employer:cleanText(fval("f_emp")), address:cleanText(fval("f_addr")), nextOfKin:cleanText(fval("f_kin")), notes:cleanText(fval("f_notes")) };
+      if(isAnalyst()){ rec.name=e.name; rec.nationalId=e.nationalId; }
       if(cl) commit(function(data){ var c=data.clients.find(function(x){return x.id===cl.id;}); if(c) Object.assign(c, rec); }, "Client updated.");
       else commit(function(data){ data.clients.push(Object.assign({ id:uid("client"), createdAt:new Date().toISOString() }, rec)); assignMissingRefs(data); }, "Client added.");
     });
+    if(isAnalyst()){ $("f_name").readOnly=true; $("f_id").readOnly=true; }
   }
   // ---- credit score: how a client has repaid us ----
   // A points scorecard built only from the client's own record with QuickServe:
@@ -4858,6 +5047,16 @@ body.doc-open{overflow:hidden}
     });
   }
 
+  // Rule 11: keep N$ 50 000 in the bank after any dividend payment, and
+  // declare only from collected profit less a 10% reserve of the loan book.
+  function policyBook(){ return num(rows.filter(function(r){ return r.status==="active"||r.status==="overdue"; }).reduce(function(s,r){ return s+r.principalOutstanding; },0)); }
+  function policyMoneyCheck(payNow, declare){
+    var pos=memberPosition(), cash=num(pos?pos.totals.cash:0);
+    if(payNow>0 && cash-payNow<CASH_FLOOR-0.001) return "Paying "+money(payNow)+" now would leave "+money(num(cash-payNow))+" in the bank. The policy keeps at least "+money(CASH_FLOOR)+" (rule 11). Pay in parts later.";
+    if(declare>0){ var room=num((pos?pos.available:0)-policyBook()*RESERVE_PCT/100);
+      if(declare>room+0.001) return "The most you can declare is "+money(Math.max(0,room))+": profit available less a "+RESERVE_PCT+"% reserve of the loan book ("+money(policyBook()*RESERVE_PCT/100)+") (rule 11)."; }
+    return null;
+  }
   function openDistributionForm(){
     var pos=memberPosition(); if(!pos) return openMembersForm();
     if(pos.locked){ toast("Payouts are locked until "+fmtLong(pos.cfg.lockUntil)+".","err"); return; }
@@ -4892,6 +5091,9 @@ body.doc-open{overflow:hidden}
       if(pos.cfg.lockUntil&&d.date<pos.cfg.lockUntil){ ferr("Payouts are locked until "+fmtLong(pos.cfg.lockUntil)+". Change this under Edit members."); return; }
       if(nowTotal>num(bal[acct]||0)+0.001){ ferr("Paying "+money(nowTotal)+" now is more than the "+money(bal[acct]||0)+" in "+accountNameById(acct)+"."); return; }
       if(d.total>pos.available+0.001&&!confirm(money(d.total)+" is more than the "+money(pos.available)+" available from profit after hold-backs. Part of it comes out of the members' capital. Declare it anyway?")) return;
+      if(policyOn(d.date)){
+        var pmon=policyMoneyCheck(nowTotal, d.total); if(pmon){ ferr(pmon); return; }
+      }
       if(nowTotal>pos.cashFree+0.001&&!confirm("Paying "+money(nowTotal)+" now leaves less than your lending reserve in the bank. Continue?")) return;
       var gid=uid("dist"), now=new Date().toISOString();
       ui.lastAccount=acct;
@@ -4927,6 +5129,7 @@ body.doc-open{overflow:hidden}
       if(amt>m.owed+0.001){ ferr(m.name+" is owed "+money(m.owed)+"."); return; }
       if(!date||date>todayISO()){ ferr("Pick the date it was paid (not in the future)."); return; }
       if(amt>num(bal[acct]||0)+0.001){ ferr("That's more than the "+money(bal[acct]||0)+" in "+accountNameById(acct)+"."); return; }
+      if(policyOn(date)){ var pmon=policyMoneyCheck(amt, 0); if(pmon){ ferr(pmon); return; } }
       if(amt>num(Math.max(0,pos.totals.cash-pos.cfg.reserve))+0.001&&!confirm("This leaves less than your lending reserve in the bank. Continue?")) return;
       var left=amt, now=new Date().toISOString(), pays=[];
       pos.distributions.slice().sort(function(a,b){ return String(a.date).localeCompare(String(b.date)); }).forEach(function(d){
@@ -4983,6 +5186,7 @@ body.doc-open{overflow:hidden}
       .map(function(c){ return '<option value="'+esc(c.id)+'"'+(c.id===sel?" selected":"")+'>'+esc(c.name||"—")+'</option>'; }).join("");
   }
   function openLoanForm(loan, prefillClientId){
+    if(!ownerOnly(loan?"Editing a loan":"Adding a loan")) return;
     closeDrawer();
     if(!state.clients.length){ toast("Add a client first.","err"); openClientForm(); return; }
     var e=loan||{};
@@ -5009,6 +5213,7 @@ body.doc-open{overflow:hidden}
       if(!issue2||!dueD){ ferr("Set both the issue and due dates."); return; }
       if(issue2>todayISO()){ ferr("Issue date can't be in the future."); return; }
       if(dueD<=issue2){ ferr("Due date must be after the issue date."); return; }
+      if(!loan && policyOn(issue2)){ ferr("From "+fmtLong(POLICY_START)+" every loan comes through the online application (rule 2). Only older loans can be entered by hand."); return; }
       if(principal*(rate/100)+fee > principal*0.3+0.001){ ferr("Interest + fees are above the 30% cost-of-credit cap for this loan."); return; }
       var sc=loan?null:clientScore(clientId);
       if(sc && sc.limit!=null && principal>sc.available+0.001 && !confirm(money(principal)+" is above the suggested amount for "+clientName(clientId)+" ("+money0(sc.available)+", grade "+(sc.grade?sc.grade.g:"—")+"). Create the loan anyway?")) return;
@@ -5046,15 +5251,18 @@ body.doc-open{overflow:hidden}
       +'<div class="scorehint" id="f_latehint"></div>'
       +'<div class="field row"><div><label>Method</label><select id="f_method"><option>Cash</option><option>Bank transfer</option><option>E-wallet</option><option>Other</option></select></div><div><label>Reference</label><input id="f_ref" placeholder="Optional"></div></div>'
       +'<div class="field"><label>Notes</label><textarea id="f_pnotes" placeholder="Optional"></textarea></div>'
-      + accountSelectHtml("f_pacct", preferredAccountId(), "Received into")
+      + (isOwner() ? accountSelectHtml("f_pacct", preferredAccountId(), "Received into")
+          : '<p style="font-size:12.5px;color:var(--muted);margin:4px 0 0">The owner checks every repayment against the bank statement.</p>')
       +'<div class="formerr" id="f_err"></div>';
     openModal("Record payment", body, "Save payment", function(){
       var loanId=fval("f_loan"), amount=num(fval("f_amount"));
       var r=rows.find(function(x){return x.loan.id===loanId;});
       if(!r||!(amount>0)){ ferr("Select a loan and enter an amount."); return; }
       if(amount>r.outstanding+0.01 && !confirm("This payment ("+money(amount)+") is more than the outstanding "+money(r.outstanding)+". Save it anyway?")){ return; }
-      var rec={ id:uid("payment"), loanId:loanId, amount:amount, date:fval("f_date"), method:fval("f_method"), reference:cleanText(fval("f_ref")), notes:cleanText(fval("f_pnotes")), accountId:fval("f_pacct"), createdAt:new Date().toISOString() };
-      ui.lastAccount=rec.accountId;
+      var rec={ id:uid("payment"), loanId:loanId, amount:amount, date:fval("f_date"), method:fval("f_method"), reference:cleanText(fval("f_ref")), notes:cleanText(fval("f_pnotes")), accountId:isOwner()?fval("f_pacct"):"", createdAt:new Date().toISOString() };
+      if(!isOwner()){ delete rec.accountId; rec.recordedBy=(session()||{}).email||""; rec.reconciledAt=null; }
+      if(rec.date>todayISO()){ ferr("The payment date can't be in the future."); return; }
+      ui.lastAccount=rec.accountId||ui.lastAccount;
       var pl=paymentLateDays(r.loan, rec.date);
       commit(function(data){ data.payments.push(rec); }, pl ? "Payment recorded — "+plural(pl,"day")+" late. "+clientName(r.loan.clientId)+" is flagged as a late payer." : "Payment recorded.");
     });
@@ -5081,16 +5289,19 @@ body.doc-open{overflow:hidden}
     });
   }
   function deleteClient(id){
+    if(!ownerOnly("Deleting a client")) return;
     var cl=client(id); if(!cl) return;
     if(state.loans.some(function(l){return l.clientId===id;})){ toast("Delete this client's loans first.","err"); return; }
     if(!confirm("Delete "+(cl.name||"this client")+"? This cannot be undone.")) return;
     runDelete(function(data){ data.clients=data.clients.filter(function(c){return c.id!==id;}); }, "Client deleted.");
   }
   function deleteLoan(id){
+    if(!ownerOnly("Deleting a loan")) return;
     if(!confirm("Delete this loan and its payments? This cannot be undone.")) return;
     runDelete(function(data){ data.loans=data.loans.filter(function(l){return l.id!==id;}); data.payments=(data.payments||[]).filter(function(p){return p.loanId!==id;}); }, "Loan deleted.");
   }
   function deletePayment(id, reopenLoanId){
+    if(!ownerOnly("Deleting a payment")) return;
     if(!confirm("Delete this payment? This cannot be undone.")) return;
     toast("Saving…");
     saveLedger(function(data){ data.payments=(data.payments||[]).filter(function(p){return p.id!==id;}); }).then(function(res){
@@ -5252,15 +5463,20 @@ body.doc-open{overflow:hidden}
     try{ var deep=new URLSearchParams(location.search).get("app"); if(deep!=null){ ui.deepApp=deep||null; history.replaceState(null,"",location.pathname+"#applications"); } }catch(e){}
     loadMe().then(function(){
       document.body.classList.toggle("analyst", me.role==="analyst");
-      if(me.role!=="analyst") return loadLedgerData();
-      // Credit analysts work on applications only; the loan book stays owner-only.
-      state={clients:[],loans:[],payments:[],expenses:[],capital:[],accounts:[],transfers:[],settings:{},updatedAt:""};
-      analyse(); go("applications");
+      // Analysts get the loan book without the business's balances (030_analyst_book.sql).
+      return loadLedgerData();
     });
   }
   function loadLedgerData(){
     pullLedger().then(function(res){
       if(res.auth===false){ signOut(); return; }
+      ui.noBook=false; document.body.classList.remove("nobook");
+      if(res.error && isAnalyst()){
+        // The owner hasn't run 030_analyst_book.sql yet: applications only, as before.
+        ui.noBook=true; document.body.classList.add("nobook");
+        state={clients:[],loans:[],payments:[],expenses:[],capital:[],accounts:[],transfers:[],settings:{},updatedAt:""};
+        analyse(); go("applications"); return;
+      }
       if(res.error){ $("content").innerHTML='<div class="empty">Could not load the ledger ('+esc(res.error)+'). Try Refresh.</div>'; return; }
       var data=(res.row&&res.row.data)||{clients:[],loans:[],payments:[],capital:[],settings:{}};
       state=Object.assign({clients:[],loans:[],payments:[],expenses:[],capital:[],accounts:[],transfers:[],settings:{},updatedAt:""},data);
@@ -5268,7 +5484,7 @@ body.doc-open{overflow:hidden}
       analyse();
       var r=(location.hash||"#dashboard").replace("#",""); if(!TITLES[r]) r="dashboard";
       go(r);
-      fillMissingRefs();
+      if(isOwner()) fillMissingRefs();
     });
   }
   function signOut(){
