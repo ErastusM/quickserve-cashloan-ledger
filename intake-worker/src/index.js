@@ -669,7 +669,7 @@ async function signAgreement(request, env, id, ctx) {
 // For any loan in the book (online or entered by hand), so they aren't tied to
 // an application: each letter has its own private link. A payment arrangement
 // is signed by the client on that link.
-const LETTER_DAYS = 60;
+const LETTER_DAYS = 2;
 const LETTER_KINDS = ["demand", "arrangement"];
 const LETTER_COLS = "id, loan_ref, client_name, amount_cents, pay_by, kind, sign_required, created_by, created_at, viewed_at, signed_at, signed_name, client_plan, plan_terms, proposal, decision, decided_at, decided_by, decision_note";
 // A proposed arrangement: the page has a place for the client's payment plan

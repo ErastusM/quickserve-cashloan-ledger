@@ -518,7 +518,8 @@ test("letters of demand: staff send one, the client opens it from a private link
   assert.equal((await send({ html, loanRef: "" })).status, 400);
   const r = await send({ html, loanRef: "QSL-2611-0137", clientName: "Ndapewa Shikongo", amount: 2600, payBy: "2026-12-21" });
   assert.equal(r.status, 201);
-  const { link } = await r.json();
+  const { link, days } = await r.json();
+  assert.equal(days, 2, "letter links last 2 days");
   assert.match(link, /^https:\/\/quickserve\.group\/letter#[A-Za-z0-9_-]{40,}$/);
   const token = link.split("#")[1];
   const list = async () => (await (await call(env, "GET", "/v2/admin/letters?loanRef=QSL-2611-0137", { headers: staff })).json()).letters;
@@ -528,6 +529,9 @@ test("letters of demand: staff send one, the client opens it from a private link
   assert.equal((await got.json()).html, html);
   const l = (await list())[0];
   assert.ok(l.viewed_at, "opening is recorded");
+  const exp = env.DB.raw.prepare("SELECT expires_at FROM letters").get().expires_at;
+  const hours = (Date.parse(exp) - Date.now()) / 3600000;
+  assert.ok(hours > 47 && hours <= 48, "expires about 48 hours after it is sent");
   assert.equal(l.amount_cents, 260000);
   assert.equal(l.pay_by, "2026-12-21");
   assert.equal(l.created_by, "staff@quickserve.group");
