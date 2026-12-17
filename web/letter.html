@@ -5,6 +5,17 @@
 <title>Your letter — QuickServe Cashloan</title>
 <meta name="description" content="A letter from QuickServe Cashloan about your loan.">
 <meta name="robots" content="noindex">
+<style>
+.pbox{display:block;width:100%;max-width:100%;min-width:0;height:48px;margin:4px 0 0;padding:0 10px;border:2px solid var(--ink);border-radius:0;background:#fff;color:var(--ink);font:inherit;font-size:17px;line-height:44px;text-align:left;box-sizing:border-box;-webkit-appearance:none;appearance:none}
+.pbox::-webkit-date-and-time-value{text-align:left;margin:0}
+.pbox::-webkit-calendar-picker-indicator{margin-left:auto}
+.pcard{margin-top:12px;padding:10px 12px 12px;border:2px solid var(--ink-3);background:rgba(255,255,255,.55)}
+.pcard .phead{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pcard .pgrid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:10px;margin-top:6px}
+.pcard label,.pfield{display:block;min-width:0}
+.psub{display:block;font-size:13px;color:var(--ink-3)}
+@media (max-width:420px){.pcard .pgrid{grid-template-columns:minmax(0,1fr);gap:8px}}
+</style>
 </head>
 <body>
 <!--#header-->
@@ -24,7 +35,7 @@
         <p style="margin:0;font-size:15px" id="pWhat"></p>
         <div id="pRows"></div>
         <button type="button" class="link-btn" id="pAdd" style="min-height:40px">+ Add another payment</button>
-        <label id="pChargeW" style="display:block;margin-top:14px;padding-top:10px;border-top:1px dashed var(--ink-3)"><b class="label" style="display:block;font-size:13px" id="pChargeL">Date you’ll pay the finance charge</b><input type="date" id="pCharge" style="width:60%;min-height:46px;border:2px solid var(--ink);border-radius:0;padding:8px 10px;font:inherit;font-size:17px;background:#fff;color:var(--ink);box-sizing:border-box;margin-top:4px"></label>
+        <label id="pChargeW" class="pcard pfield"><b class="label" style="display:block;font-size:13px" id="pChargeL">Date you’ll pay the finance charge</b><input type="date" id="pCharge" class="pbox"></label>
         <p id="pSum" style="margin:8px 0 0;font-size:15px"></p>
       </div>
       <label class="field" style="margin-top:12px"><span class="label">Type your full name, as on the letter</span><input name="name" autocomplete="name"></label>
@@ -100,7 +111,7 @@
       : "Pay the <b>" + money(plan.charges) + "</b> you owe, in one payment or a few.";
     $("pChargeW").style.display = plan.principal > 0 && plan.charges > 0 ? "block" : "none";
     $("pChargeL").textContent = "Date you’ll pay the " + money(plan.charges) + " finance charge";
-    $("sTick").textContent = "I propose this payment plan, I have read the letter, and I agree to sign it electronically. My typed name and signature count as my signature on paper.";
+    $("sTick").textContent = "I propose this payment plan, I have read the letter, including the consent to judgment, and I agree to sign it electronically. My typed name and signature count as my signature on paper.";
     $("sGo").textContent = "Sign and send my plan";
     $("pPlan").hidden = false;
     $("pRows").innerHTML = ""; addRow(plan.target); sum();
@@ -108,13 +119,12 @@
   function addRow(amount) {
     var n = $("pRows").children.length; if (n >= 12) return;
     var d = document.createElement("div");
-    var box = "width:100%;min-height:46px;border:2px solid var(--ink);border-radius:0;padding:8px 10px;font:inherit;font-size:17px;background:#fff;color:var(--ink);box-sizing:border-box";
-    d.style.cssText = "margin-top:14px;padding-top:10px;border-top:1px dashed var(--ink-3)";
-    d.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:baseline"><b class="label" style="font-size:13px">Payment ' + (n + 1) + '</b>'
+    d.className = "pcard";
+    d.innerHTML = '<div class="phead"><b class="label" style="font-size:13px">Payment ' + (n + 1) + '</b>'
       + '<button type="button" class="link-btn" data-px style="min-height:32px"' + (n ? '' : ' hidden') + '>Remove</button></div>'
-      + '<div style="display:grid;grid-template-columns:1.2fr 1fr;gap:8px;margin-top:4px">'
-      + '<label style="display:block"><span style="display:block;font-size:13px;color:var(--ink-3)">Pay on</span><input type="date" data-pd style="' + box + '"></label>'
-      + '<label style="display:block"><span style="display:block;font-size:13px;color:var(--ink-3)">Amount (N$)</span><input type="number" inputmode="decimal" min="0" step="0.01" data-pa style="' + box + '" value="' + (amount != null ? amount : "") + '"></label></div>';
+      + '<div class="pgrid">'
+      + '<label><span class="psub">Pay on</span><input type="date" data-pd class="pbox"></label>'
+      + '<label><span class="psub">Amount (N$)</span><input type="number" inputmode="decimal" min="0" step="0.01" data-pa class="pbox" value="' + (amount != null ? amount : "") + '"></label></div>';
     $("pRows").appendChild(d);
     d.querySelector("[data-pa]").addEventListener("input", sum);
     d.querySelector("[data-px]").onclick = function () { d.remove(); renumber(); sum(); };

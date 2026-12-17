@@ -4322,7 +4322,7 @@ body.doc-open{overflow:hidden}
       +'<p><strong>3.1 No other charges.</strong> No application, assessment, quotation, payout, monthly or insurance fee. '+esc(TERMS.early)+'</p>'
       +'<p><strong>3.2 If you do not pay.</strong> '+esc(TERMS.late)+' Call us before the due date if you will have a problem.</p>'
       +'<h2>4. Repaying</h2>'
-      +'<p>Pay <strong>'+M(d.C)+'</strong> on or before <strong>'+esc(fmtLong(o.due))+'</strong> in cash (get a receipt) or by EFT to '+repayAccountHtml(co)+'. Use your name and reference <strong>'+esc(a.id)+'</strong> as the payment reference, and WhatsApp the proof to '+esc(co.whatsapp||co.cell)+'.</p>'
+      +'<p>Pay <strong>'+M(d.C)+'</strong> on or before <strong>'+esc(fmtLong(o.due))+'</strong> by EFT to '+repayAccountHtml(co)+'. Use your name and reference <strong>'+esc(a.id)+'</strong> as the payment reference, and WhatsApp the proof to '+esc(co.whatsapp||co.cell)+'.</p>'
       +'<h2>5. This quotation</h2>'
       +'<p>If you accept by <strong>'+esc(fmtLong(validTo))+'</strong> and your circumstances have not changed, your loan agreement will be on exactly these terms and can cost no more. We may withdraw it earlier only if information you gave us was untrue or incomplete, or your ability to repay has materially changed, and we will tell you why. After that date we must reassess. Questions? Ask before you sign; we will explain in a language you understand.</p>'
       +'<div class="sigrow two">'+sigCol(sig, co.officer, 'For '+esc(co.legalName)+(co.cc?' · '+esc(co.cc):''))
@@ -4494,7 +4494,7 @@ body.doc-open{overflow:hidden}
       +'<h2>2. Our demand</h2>'
       +'<p>We demand that you pay <strong>'+M(r.outstanding)+'</strong> on or before <strong>'+esc(fmtLong(payBy))+'</strong>. We add no late fees or default interest: this is all you owe.</p>'
       +'<h2>3. How to pay</h2>'
-      +'<p>Pay in cash at our office (get a receipt) or by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
+      +'<p>Pay by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
       +'<h2>4. If you do not pay by '+esc(fmtLong(payBy))+'</h2>'
       +'<p>We will hand your account to a collector or attorney to recover the amount owed. Any legal costs are payable only as a court allows. We may also report this overdue amount to a registered credit bureau, as you agreed when you applied (privacy notice, section 9). A bad credit record can make it harder for you to get credit.</p>'
       +'<h2>5. Can’t pay it all?</h2>'
@@ -4707,11 +4707,12 @@ body.doc-open{overflow:hidden}
       +(plan.clientPlan?'<!--PAYMENT-PLAN--><p class="muted">[The client fills in the payment dates and amounts on their phone.]</p><!--/PAYMENT-PLAN-->'
       :'<table><tr style="font-weight:700"><td>#</td><td>Pay on or before</td><td>For</td><td style="text-align:right">Amount</td></tr>'+sched
         +'<tr style="font-weight:700"><td></td><td colspan="2">Total</td><td style="text-align:right;white-space:nowrap">'+M(plan.balance)+'</td></tr></table>')
-      +'<p>Pay in cash at our office (get a receipt) or by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
+      +'<p>Pay by EFT to '+repayAccountHtml(co)+', with reference <strong>'+esc(ref)+'</strong>, and WhatsApp the proof of payment to '+esc(co.whatsapp||co.cell)+'.</p>'
       +'<h2>3. Terms</h2><ol>'
       +'<li><strong>No extra charges.</strong> No fees, interest or other charges are added. '+M(plan.balance)+' is all I owe, unless a court orders costs.</li>'
       +'<li><strong>How my payments are used.</strong> From the date of this arrangement, every payment I make goes first to the capital (the amount lent to me) and then to the finance charge. This replaces the order of payment in my loan agreement.</li>'
       +'<li><strong>If I miss a payment.</strong> <strong>If any payment above is not paid in full on or before its date, this arrangement ends immediately and the whole unpaid balance becomes due at once. There is no grace period. '+biz+' may then, without further notice or demand, hand my account to a debt collector or attorney to recover it and report it to a registered credit bureau.</strong> Legal costs are payable only as a court allows.</li>'
+      +'<li><strong>Consent to judgment.</strong> If I break this arrangement, I consent under section 58 of the Magistrates’ Courts Act 32 of 1944 to judgment being granted against me for the whole unpaid balance, with interest at the legal rate from the date of judgment and collection costs as far as the law allows. '+biz+' may apply for this judgment without further notice to me.</li>'
       +'<li><strong>Paying early.</strong> I may pay more, or pay earlier, at any time.</li>'
       +'<li><strong>Acknowledgement of debt.</strong> This is a written acknowledgement of my debt. It interrupts prescription under the Prescription Act 68 of 1969, and '+biz+' may rely on it in court.</li>'
       +'<li><strong>Changes.</strong> This arrangement can be changed only in writing, signed by both of us. If '+biz+' accepts a late or short payment, it does not give up any of its rights.</li>'
